@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.04) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.05) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.04';
+const APP_VERSION = 'V12.05';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -14139,8 +14139,321 @@ function FollowUpPage({
     consumersByEmail: consumersByEmail
   }));
 }
+function KbPainPribonCarnet({
+  session,
+  st,
+  day,
+  setDay
+}) {
+  const showToast = React.useContext(ToastContext);
+  const [doc, setDoc] = React.useState(undefined);
+  const [tarif, setTarif] = React.useState({});
+  const [qty, setQty] = React.useState({});
+  const [err, setErr] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [next, setNext] = React.useState([]);
+  const [tick, setTick] = React.useState(0);
+  const docId = `${day}_${st.code}`;
+  const breads = React.useMemo(() => BRUT_DE_PAIN.map(b => ({
+    key: kbPainKey(b.name),
+    name: b.name,
+    bdp: b.bdp,
+    poids: b.poids,
+    defPrice: b.price
+  })), []);
+  React.useEffect(() => {
+    const t = setInterval(() => setTick(x => x + 1), 30000);
+    return () => clearInterval(t);
+  }, []);
+  React.useEffect(() => {
+    let stop = false;
+    setDoc(undefined);
+    setErr('');
+    (async () => {
+      try {
+        const [d, t] = await Promise.all([storage.getDoc('pain_pribon', docId), storage.getDoc('pain_pribon', 'tarif').catch(() => null)]);
+        if (stop) return;
+        setDoc(d);
+        setTarif(t && t.prices || {});
+        const q = {};
+        (d && d.lines || []).forEach(l => {
+          q[l.key] = l.qty;
+        });
+        setQty(q);
+      } catch (e) {
+        if (!stop) {
+          setErr(e.message || String(e));
+          setDoc(null);
+        }
+      }
+      const up = [];
+      for (let i = 1; i <= 10; i++) {
+        const d2 = addDays(day, i);
+        try {
+          const x = await storage.getDoc('pain_pribon', `${d2}_${st.code}`);
+          if (x && (x.lines || []).some(l => l.qty > 0)) up.push({
+            day: d2,
+            nb: x.nb || x.lines.reduce((t, l) => t + (l.qty || 0), 0)
+          });
+        } catch (_) {}
+      }
+      if (!stop) setNext(up);
+    })();
+    return () => {
+      stop = true;
+    };
+  }, [docId]);
+  const deadline = kbPainPribonDeadline(day);
+  const open = Date.now() < deadline;
+  void tick;
+  const invoiced = !!(doc && doc.invoiced);
+  const canEdit = open && !invoiced && doc !== undefined && !err;
+  const priceOf = b => tarif[b.key] != null ? Number(tarif[b.key]) || 0 : b.defPrice || 0;
+  const extra = (doc && doc.lines || []).filter(l => !breads.some(b => b.key === l.key)).map(l => ({
+    key: l.key,
+    name: l.name,
+    bdp: kbProdName(l.name),
+    extraPrice: l.price
+  }));
+  const list = [...breads, ...extra];
+  const nb = list.reduce((t, b) => t + (Number(qty[b.key]) || 0), 0);
+  const saved = doc && doc.lines || [];
+  const dirty = list.some(b => (Number(qty[b.key]) || 0) !== ((saved.find(l => l.key === b.key) || {}).qty || 0));
+  const addQ = (k, d) => setQty(q => ({
+    ...q,
+    [k]: Math.max(0, Math.min(99, (Number(q[k]) || 0) + d))
+  }));
+  const fmtDl = new Date(deadline).toLocaleString('fr-FR', {
+    timeZone: 'Europe/Paris',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+  const nextOpen = !open ? kbPainPribonNextDay(st.site) : null;
+  const save = async () => {
+    if (!canEdit) return;
+    const lines = list.filter(b => (Number(qty[b.key]) || 0) > 0).map(b => ({
+      key: b.key,
+      name: b.name,
+      producer: 'Brut de pain',
+      qty: Number(qty[b.key]) || 0,
+      price: Math.round((b.extraPrice != null ? b.extraPrice : priceOf(b)) * 100) / 100
+    }));
+    setBusy(true);
+    try {
+      if (!lines.length) {
+        if (doc) {
+          await storage.deleteDoc('pain_pribon', docId);
+          setDoc(null);
+          showToast('Commande de pain annulée');
+        }
+        return;
+      }
+      const c = window.__kbClaims || {};
+      const data = {
+        type: 'order',
+        date: day,
+        store: st.code,
+        storeName: st.label,
+        lines,
+        nb: lines.reduce((t, l) => t + l.qty, 0),
+        total: Math.round(lines.reduce((t, l) => t + l.qty * l.price, 0) * 100) / 100,
+        by: String(c.kbName || session.name || 'Boutique').slice(0, 60),
+        byUid: c.uid || '',
+        at: new Date().toISOString(),
+        invoiced: false,
+        src: 'distrib'
+      };
+      await storage.setDoc('pain_pribon', docId, data, {
+        replace: true
+      });
+      setDoc({
+        id: docId,
+        ...data
+      });
+      showToast(`✓ ${data.nb} pain${data.nb > 1 ? 's' : ''} commandé${data.nb > 1 ? 's' : ''} pour le ${formatDateShort(day)}`);
+    } catch (e) {
+      const m = e.message || String(e);
+      showToast(/permission/i.test(m) ? '⛔ Refusé : heure limite passée ou commande déjà facturée' : 'Erreur : ' + m);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return React.createElement("div", {
+    style: {
+      background: '#e8f5e9',
+      border: '2px solid #2e7d32',
+      borderRadius: 14,
+      padding: '12px 14px'
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 20,
+      fontWeight: 800,
+      marginBottom: 4
+    }
+  }, "\uD83C\uDFEA Pain ", st.label.replace(/^PRIBON/i, 'Pribon').replace(/BICHAT/, 'Bichat'), " ", nb > 0 && React.createElement("span", {
+    style: {
+      fontSize: 24,
+      color: '#1b5e20'
+    }
+  }, "\xB7 ", nb)), React.createElement("div", {
+    style: {
+      fontSize: 15,
+      marginBottom: 8,
+      color: open ? '#1b5e20' : 'var(--danger)',
+      fontWeight: 700
+    }
+  }, invoiced ? React.createElement(React.Fragment, null, "\uD83D\uDD12 Commande factur\xE9e") : open ? React.createElement(React.Fragment, null, "\u23F0 \xC0 commander avant ", fmtDl) : React.createElement(React.Fragment, null, "\uD83D\uDD12 Commande close (heure limite : 10h la veille)")), err ? React.createElement("div", {
+    style: {
+      color: 'var(--danger)',
+      fontSize: 14
+    }
+  }, "Lecture impossible : ", err) : doc === undefined ? React.createElement("div", {
+    style: {
+      color: 'var(--ink-mute)'
+    }
+  }, "Chargement\u2026") : React.createElement(React.Fragment, null, invoiced && React.createElement("div", {
+    className: "alert-info",
+    style: {
+      fontSize: 14,
+      marginBottom: 6
+    }
+  }, "\uD83D\uDD12 Commande factur\xE9e : plus modifiable."), (canEdit ? list : list.filter(b => (Number(qty[b.key]) || 0) > 0)).map(b => {
+    const q = Number(qty[b.key]) || 0;
+    return React.createElement("div", {
+      key: b.key,
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: '8px 0',
+        borderBottom: '1px solid #c8e6c9',
+        background: q && canEdit ? '#f1f8e9' : 'transparent'
+      }
+    }, !canEdit && React.createElement(KbQty, {
+      q: q,
+      big: true
+    }), React.createElement("div", {
+      style: {
+        flex: 1,
+        minWidth: 0
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 18,
+        fontWeight: 700
+      }
+    }, "\uD83C\uDF5E ", b.bdp || kbProdName(b.name), b.poids ? React.createElement("span", {
+      style: {
+        fontSize: 13,
+        fontWeight: 600,
+        color: 'var(--ink-mute)'
+      }
+    }, " \xB7 ", b.poids) : null)), canEdit && React.createElement(React.Fragment, null, React.createElement("button", {
+      disabled: !q || busy,
+      onClick: () => addQ(b.key, -1),
+      "aria-label": "moins",
+      style: {
+        width: 52,
+        height: 52,
+        fontSize: 28,
+        fontWeight: 800,
+        borderRadius: 12,
+        border: '2px solid #a5d6a7',
+        background: '#fff'
+      }
+    }, "\u2212"), React.createElement("div", {
+      style: {
+        width: 46,
+        textAlign: 'center',
+        fontSize: 26,
+        fontWeight: 900,
+        color: q ? '#1b5e20' : '#bbb'
+      }
+    }, q), React.createElement("button", {
+      disabled: busy,
+      onClick: () => addQ(b.key, 1),
+      "aria-label": "plus",
+      style: {
+        width: 52,
+        height: 52,
+        fontSize: 28,
+        fontWeight: 800,
+        borderRadius: 12,
+        border: 'none',
+        background: '#2e7d32',
+        color: '#fff'
+      }
+    }, "+")));
+  }), !canEdit && !nb && React.createElement("div", {
+    style: {
+      color: 'var(--ink-mute)',
+      fontSize: 15
+    }
+  }, "Pas de commande de pain pour ce jour."), canEdit && React.createElement("button", {
+    className: "btn-primary btn-lg",
+    disabled: busy || !dirty,
+    onClick: save,
+    style: {
+      marginTop: 10,
+      width: '100%',
+      fontSize: 19,
+      padding: 16,
+      background: dirty ? '#2e7d32' : '#9e9e9e',
+      borderColor: dirty ? '#2e7d32' : '#9e9e9e'
+    }
+  }, busy ? 'Enregistrement…' : !dirty ? doc ? '✓ Commande enregistrée' : 'Choisis les pains avec +' : nb ? `💾 Commander ${nb} pain${nb > 1 ? 's' : ''}` : '🗑️ Annuler la commande'), doc && doc.by && React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: 'var(--ink-mute)',
+      marginTop: 6
+    }
+  }, "Command\xE9 par ", doc.by, doc.at ? ' · ' + new Date(doc.at).toLocaleString('fr-FR', {
+    timeZone: 'Europe/Paris',
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  }) : '')), nextOpen && nextOpen !== day && React.createElement("button", {
+    className: "btn-secondary",
+    style: {
+      marginTop: 10,
+      width: '100%',
+      fontSize: 17,
+      fontWeight: 800
+    },
+    onClick: () => setDay(nextOpen)
+  }, "\uD83E\uDD56 Commander pour le ", formatDateShort(nextOpen), " \u2192"), next.length > 0 && React.createElement("div", {
+    style: {
+      marginTop: 10
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 14,
+      fontWeight: 700
+    }
+  }, "\uD83D\uDCC5 D\xE9j\xE0 command\xE9 pour les jours suivants :"), React.createElement("div", {
+    style: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: 6,
+      marginTop: 4
+    }
+  }, next.map(n => React.createElement("button", {
+    key: n.day,
+    className: "btn-secondary",
+    style: {
+      width: 'auto'
+    },
+    onClick: () => setDay(n.day)
+  }, formatDateShort(n.day), " \xB7 ", n.nb, " pain(s)")))));
+}
 function KbPainSuivi({
-  currentSite
+  currentSite,
+  session
 }) {
   const [day, setDay] = React.useState(() => {
     try {
@@ -14150,15 +14463,12 @@ function KbPainSuivi({
     }
   });
   const [kbg, setKbg] = React.useState(null);
-  const [pri, setPri] = React.useState(null);
-  const [next, setNext] = React.useState([]);
   const [err, setErr] = React.useState('');
   const [showCli, setShowCli] = React.useState(false);
-  const isBic = currentSite === 'BIC';
+  const priStores = PRIBON_STORES.filter(x => x.site === currentSite);
   React.useEffect(() => {
     let stop = false;
     setKbg(null);
-    setPri(null);
     setErr('');
     (async () => {
       try {
@@ -14185,32 +14495,6 @@ function KbPainSuivi({
       } catch (e) {
         if (!stop) setErr(e.message || String(e));
       }
-      if (isBic) {
-        try {
-          const d = await storage.getDoc('pain_pribon', `${day}_PRIBIC`);
-          if (!stop) setPri(d || {
-            lines: []
-          });
-          const up = [];
-          for (let i = 1; i <= 10; i++) {
-            const d2 = addDays(day, i);
-            try {
-              const x = await storage.getDoc('pain_pribon', `${d2}_PRIBIC`);
-              if (x && (x.lines || []).some(l => l.qty > 0)) up.push({
-                day: d2,
-                nb: x.nb || x.lines.reduce((t, l) => t + (l.qty || 0), 0)
-              });
-            } catch (_) {}
-          }
-          if (!stop) setNext(up);
-        } catch (e) {
-          if (!stop) {
-            setPri({
-              err: e.message || String(e)
-            });
-          }
-        }
-      }
     })();
     return () => {
       stop = true;
@@ -14223,7 +14507,6 @@ function KbPainSuivi({
     padding: '12px 14px'
   });
   const nbK = kbg ? kbg.tot.reduce((t, x) => t + x[1], 0) : 0;
-  const priLines = pri && !pri.err ? (pri.lines || []).filter(l => l.qty > 0) : [];
   return React.createElement("div", {
     className: "stack"
   }, React.createElement("div", {
@@ -14324,84 +14607,13 @@ function KbPainSuivi({
       fontSize: 15,
       padding: '4px 0'
     }
-  }, React.createElement("b", null, c.name), " : ", c.items.map(it => (parseInt(it.qty, 10) || 1) + '× ' + kbProdName(it.produit || it.name || '')).join(', '))))), isBic && React.createElement("div", {
-    style: box('#e8f5e9', '#2e7d32')
-  }, React.createElement("div", {
-    style: {
-      fontSize: 18,
-      fontWeight: 800,
-      marginBottom: 6
-    }
-  }, "\uD83C\uDFEA Pain Pribon Bichat ", priLines.length ? React.createElement("span", {
-    style: {
-      fontSize: 22,
-      color: '#1b5e20'
-    }
-  }, "\xB7 ", priLines.reduce((t, l) => t + (l.qty || 0), 0)) : null), !pri ? React.createElement("div", {
-    style: {
-      color: 'var(--ink-mute)'
-    }
-  }, "Chargement\u2026") : pri.err ? React.createElement("div", {
-    style: {
-      color: 'var(--danger)',
-      fontSize: 14
-    }
-  }, "Lecture impossible : ", pri.err, /permission/i.test(pri.err) ? ' (droit de lecture « pain_pribon » à ouvrir pour la distrib)' : '') : !priLines.length ? React.createElement("div", {
-    style: {
-      color: 'var(--ink-mute)'
-    }
-  }, "Pas de commande Pribon pour ce jour.") : priLines.map((l, i) => React.createElement("div", {
-    key: i,
-    style: {
-      display: 'flex',
-      alignItems: 'center',
-      gap: 10,
-      padding: '6px 0',
-      borderBottom: '1px solid #c8e6c9'
-    }
-  }, React.createElement(KbQty, {
-    q: l.qty,
-    big: true
-  }), React.createElement("span", {
-    style: {
-      fontSize: 17,
-      fontWeight: 600
-    }
-  }, kbProdName(l.name || l.key || '')))), pri && pri.by && React.createElement("div", {
-    style: {
-      fontSize: 12,
-      color: 'var(--ink-mute)',
-      marginTop: 6
-    }
-  }, "Command\xE9 par ", pri.by, pri.at ? ' · ' + new Date(pri.at).toLocaleString('fr-FR', {
-    day: '2-digit',
-    month: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit'
-  }) : ''), next.length > 0 && React.createElement("div", {
-    style: {
-      marginTop: 10
-    }
-  }, React.createElement("div", {
-    style: {
-      fontSize: 14,
-      fontWeight: 700
-    }
-  }, "\uD83D\uDCC5 Commandes Pribon d\xE9j\xE0 pass\xE9es pour les jours suivants :"), React.createElement("div", {
-    style: {
-      display: 'flex',
-      flexWrap: 'wrap',
-      gap: 6,
-      marginTop: 4
-    }
-  }, next.map(n => React.createElement("button", {
-    key: n.day,
-    className: "btn-secondary",
-    style: {
-      width: 'auto'
-    },
-    onClick: () => setDay(n.day)
-  }, formatDateShort(n.day), " \xB7 ", n.nb, " pain(s)"))))));
+  }, React.createElement("b", null, c.name), " : ", c.items.map(it => (parseInt(it.qty, 10) || 1) + '× ' + kbProdName(it.produit || it.name || '')).join(', '))))), priStores.map(st => React.createElement(KbPainPribonCarnet, {
+    key: st.code,
+    session: session,
+    st: st,
+    day: day,
+    setDay: setDay
+  })));
 }
 const KB_CARNET = [{
   k: 'nonrecup',
@@ -14422,7 +14634,7 @@ const KB_CARNET = [{
   k: 'pain',
   ic: '🥖',
   t: 'Commande pain',
-  d: 'Les pains du jour (ou d\'une autre date)'
+  d: 'Les pains du jour · commande du pain Pribon (avant 10h la veille)'
 }, {
   k: 'infos',
   ic: '📋',
@@ -14523,7 +14735,8 @@ function KbCarnetPage({
     isClosed: isClosed,
     consumersByEmail: consumersByEmail
   })), sec === 'pain' && React.createElement(KbPainSuivi, {
-    currentSite: currentSite
+    currentSite: currentSite,
+    session: session
   }), sec === 'infos' && React.createElement(InfosPage, {
     session: session,
     currentSite: currentSite
@@ -37911,8 +38124,29 @@ function MuOrdersLoadPage({
 const PRIBON_STORES = [{
   code: 'PRIBIC',
   label: 'PRIBON BICHAT',
-  short: 'PRIBON'
+  short: 'PRIBON',
+  site: 'BIC'
 }];
+function kbPainPribonDeadline(day) {
+  const veille = addDays(day, -1);
+  for (const h of [8, 9]) {
+    const ms = Date.parse(veille + 'T' + String(h).padStart(2, '0') + ':00:00Z');
+    const p = kbParisParts(ms);
+    if (p.ymd === veille && p.hh === '10') return ms;
+  }
+  return Date.parse(veille + 'T09:00:00Z');
+}
+function kbPainPribonOpen(day) {
+  return Date.now() < kbPainPribonDeadline(day);
+}
+function kbPainPribonNextDay(site) {
+  let d = addDays(todayKey(), 1);
+  for (let i = 0; i < 21; i++) {
+    if (sitesForDate(d).includes(site) && kbPainPribonOpen(d)) return d;
+    d = addDays(d, 1);
+  }
+  return null;
+}
 const BRUT_DE_PAIN = [{
   bdp: 'Brioche tressée',
   name: 'Brioche tressée',
@@ -42835,7 +43069,8 @@ function kbClientMailsClients(day, data) {
       producer: it.producteur || '',
       qty: it.qty || 1,
       cat: it.cat || DISPATCH_TYPE[it.dispatchType] || 'frais',
-      type: it.type || it.format || ''
+      type: it.type || it.format || '',
+      pu: Number(it.consumer_price) || 0
     }));
   });
   const lmIdx = {};
@@ -42976,6 +43211,36 @@ function kbCmExcHtml(x, day) {
   const corps = x.closed ? `Le lieu est exceptionnellement <b>fermé</b> le ${kbEsc(kbCmDate(day))}.` : `Le ${kbEsc(kbCmDate(day))}, retrait <b style="font-size:24px">${kbEsc(x.hours)}</b>${x.usual && x.usual !== x.hours ? `<br><span style="font-size:15px">au lieu de ${kbEsc(x.usual)} habituellement</span>` : ''}`;
   return `<tr><td style="padding:16px 22px 0"><div style="background:#fff3e0;border:4px solid #ef6c00;border-radius:14px;padding:14px 16px;text-align:center;color:#7a3300"><div style="font-size:22px;font-weight:900;color:#e65100;letter-spacing:.5px">${titre}</div><div style="font-size:18px;margin-top:6px;line-height:1.4">${corps}</div>${x.note ? `<div style="font-size:15px;margin-top:6px;color:#555">${kbEsc(x.note)}</div>` : ''}</div></td></tr>`;
 }
+function kbCmLineAmt(l) {
+  const pu = Number(l.pu) || 0,
+    q = Number(l.qty) || 1;
+  const brut = pu * q;
+  const remN = l.rem ? l.rem.n && l.rem.n < q ? l.rem.n : q : 0;
+  const remise = l.rem ? Math.round(pu * remN * (Number(l.rem.pct) || 0) / 100) : 0;
+  return {
+    pu,
+    q,
+    brut,
+    remise,
+    net: brut - remise
+  };
+}
+function kbCmTotals(kind, c) {
+  const sum = (arr, f) => arr.reduce((t, l) => t + f(kbCmLineAmt(l)), 0);
+  const lmIn = kind === 'cloture' ? [] : c.lm.filter(l => l.lmState === 'ok');
+  const lmMaybe = kind === 'cloture' ? c.lm : c.lm.filter(l => l.lmState === 'attente' || l.lmState === 'nd');
+  const fact = [...c.casier, ...c.hors, ...lmIn];
+  const missing = fact.some(l => !(Number(l.pu) > 0));
+  return {
+    brut: sum(fact, a => a.brut),
+    remise: sum(fact, a => a.remise),
+    net: sum(fact, a => a.net),
+    rupt: sum(c.rupt, a => a.brut),
+    lm: sum(lmMaybe, a => a.brut),
+    missing
+  };
+}
+const kbCmEur = cents => ((cents || 0) / 100).toFixed(2).replace('.', ',') + ' €';
 function kbMailHtml(kind, day, c, lieu, hours) {
   const G = '#2e7d32',
     jour = kbCmDate(day);
@@ -42983,7 +43248,19 @@ function kbMailHtml(kind, day, c, lieu, hours) {
   const lieuNom = lieu && lieu.name || SITE_NAMES[c.site] || c.site;
   const qte = l => l.repl ? `${l.qty > 1 ? `<b>${l.qty} ×</b> ` : ''}<b>${kbEsc(l.repl.to)}</b> <span style="display:inline-block;background:#ea580c;color:#fff;font-weight:800;font-size:12px;border-radius:6px;padding:1px 6px">🔄 REMPLACEMENT</span><br><span style="color:#9a3412;font-size:13px">à la place de <s>${kbEsc(l.product)}</s> (indisponible)</span>` : `${l.qty > 1 ? `<b>${l.qty} ×</b> ` : ''}${kbEsc(l.product)}${l.type ? ` <span style="color:#777">· ${kbEsc(l.type)}</span>` : ''}`;
   const rem = l => l.rem ? ` <span style="color:#a3125b;font-weight:700">· remise -${l.rem.pct}%${l.rem.n ? ' sur ' + l.rem.n : ''}${l.rem.reason ? ' (' + kbEsc(l.rem.reason) + ')' : ''}</span>` : '';
-  const list = (arr, fn) => arr.map(l => `<tr><td style="padding:7px 0;border-bottom:1px solid #eee;font-size:15px;line-height:1.35">${fn(l)}</td></tr>`).join('');
+  const prix = (l, off) => {
+    const a = kbCmLineAmt(l);
+    if (!a.pu) return '';
+    const st = off ? 'text-decoration:line-through;color:#999' : 'color:#222';
+    return `<div style="${st};font-weight:700;white-space:nowrap">${kbCmEur(a.brut)}</div>${a.q > 1 ? `<div style="font-size:12px;color:#888;white-space:nowrap">${a.q} × ${kbCmEur(a.pu)}</div>` : ''}${!off && a.remise ? `<div style="font-size:13px;color:#a3125b;font-weight:700;white-space:nowrap">− ${kbCmEur(a.remise)}</div>` : ''}`;
+  };
+  const list = (arr, fn, off) => arr.map(l => `<tr><td style="padding:7px 0;border-bottom:1px solid #eee;font-size:15px;line-height:1.35">${fn(l)}</td><td style="padding:7px 0 7px 10px;border-bottom:1px solid #eee;font-size:15px;text-align:right;vertical-align:top">${prix(l, typeof off === 'function' ? off(l) : !!off)}</td></tr>`).join('');
+  const tot = kbCmTotals(kind, c);
+  const totBox = () => {
+    if (!tot.brut && !tot.rupt) return '';
+    const row = (lab, val, st) => `<tr><td style="padding:3px 0;font-size:15px;${st || ''}">${lab}</td><td style="padding:3px 0;font-size:15px;text-align:right;white-space:nowrap;${st || ''}">${val}</td></tr>`;
+    return `<tr><td style="padding:18px 0 0"><div style="background:#f7f7f2;border:2px solid #ddd;border-radius:12px;padding:12px 14px"><div style="font-size:16px;font-weight:800;margin-bottom:6px">💶 Détail du prix</div><table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">` + row('Produits', kbCmEur(tot.brut)) + (tot.remise ? row('Remises', '− ' + kbCmEur(tot.remise), 'color:#a3125b;font-weight:700') : '') + `<tr><td colspan="2" style="border-top:1px solid #ccc;padding-top:6px"></td></tr>` + row('<b>Total estimé</b>', `<b style="font-size:22px;color:${G}">${kbCmEur(tot.net)}</b>`) + (tot.lm ? row('+ dernière minute, si reçue', '+ ' + kbCmEur(tot.lm), 'color:#7c3aed;font-size:13px') : '') + (tot.rupt ? row('Ruptures (non facturées)', `<s>${kbCmEur(tot.rupt)}</s>`, 'color:#999;font-size:13px') : '') + `</table><div style="font-size:12px;color:#777;margin-top:6px">Prix de vente TTC. Montant final débité le jour du retrait (poids réels ±10 %${tot.missing ? ', certains prix non connus ici' : ''}).</div></div></td></tr>`;
+  };
   const section = (title, color, sub, rows) => rows ? `<tr><td style="padding:18px 0 4px"><div style="font-size:16px;font-weight:800;color:${color}">${title}</div>${sub ? `<div style="font-size:13px;color:#666;margin-top:2px">${sub}</div>` : ''}<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:6px">${rows}</table></td></tr>` : '';
   const isDom = c.site === 'DOM';
   const horaire = hours ? `${hours.start.replace(':', 'h')} – ${hours.end.replace(':', 'h')}` : '';
@@ -43005,7 +43282,7 @@ function kbMailHtml(kind, day, c, lieu, hours) {
 <tr><td style="background:#c62828;padding:16px 22px;color:#fff;font-size:22px;font-weight:900">🥬 Kelbongoo<div style="font-size:15px;font-weight:700;opacity:.95;margin-top:2px">Votre commande du ${kbEsc(jour)} n'est pas disponible</div></td></tr>
 <tr><td style="padding:20px 22px 4px;font-size:16px;line-height:1.5">Bonjour ${kbEsc(first)},<br><br>Nous sommes désolés : ${nR > 1 ? 'les produits de votre commande sont' : 'le produit de votre commande est'} <b>en rupture</b> pour le <b>${kbEsc(jour)}</b>.</td></tr>
 <tr><td style="padding:14px 22px"><div style="border:3px solid #c62828;border-radius:14px;padding:16px;text-align:center;background:#fdecec"><div style="font-size:26px;font-weight:900;color:#c62828">🚫 Rien à retirer</div><div style="font-size:17px;font-weight:700;color:#333;margin-top:6px">Inutile de vous déplacer${isDom ? ' : aucune livraison' : ''}.<br>Rien ne vous sera débité.</div></div></td></tr>
-<tr><td style="padding:0 22px"><table width="100%" cellpadding="0" cellspacing="0">${section('🚫 En rupture', '#c62828', 'Non disponibles : non facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`))}</table></td></tr>
+<tr><td style="padding:0 22px"><table width="100%" cellpadding="0" cellspacing="0">${section('🚫 En rupture', '#c62828', 'Non disponibles : non facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`, true))}</table></td></tr>
 <tr><td style="padding:22px;font-size:12px;color:#777;line-height:1.5">Une question ? Répondez à ce mail ou écrivez à <a href="mailto:contact@kelbongoo.com" style="color:${G}">contact@kelbongoo.com</a>.<br><br>À très vite,<br><b>L'équipe Kelbongoo</b></td></tr>
 </table></td></tr></table></body></html>`;
   }
@@ -43017,13 +43294,15 @@ function kbMailHtml(kind, day, c, lieu, hours) {
     sections += section(`🧺 Dans votre casier (${c.casier.reduce((a, l) => a + l.qty, 0)} article${c.casier.reduce((a, l) => a + l.qty, 0) > 1 ? 's' : ''})`, '#222', '', list(c.casier, l => qte(l) + rem(l)));
     sections += section('🤲 Hors casier', '#7a3a12', 'Remis en main propre par le distributeur.', list(c.hors, l => qte(l) + ' <span style="color:#7a3a12">(hors casier)</span>' + rem(l)));
     sections += section('🟣 Dernière minute (probable)', '#7c3aed', 'Produits attendus le jour de la distribution : ajoutés s\'ils arrivent, sinon non facturés.', list(c.lm, lmLabel));
-    sections += section('🚫 En rupture', '#c62828', 'Non disponibles : ils ne vous seront pas facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`));
+    sections += section('🚫 En rupture', '#c62828', 'Non disponibles : ils ne vous seront pas facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`, true));
+    sections += totBox();
   } else {
     intro = isDom ? `Bonjour ${kbEsc(first)},<br><br>Votre commande Kelbongoo est livrée <b>aujourd'hui</b>${horaire ? ` entre <b>${horaire}</b>` : ''}.` : `Bonjour ${kbEsc(first)},<br><br>Votre commande vous attend <b>aujourd'hui</b>${horaire ? ` entre <b>${horaire}</b>` : ''} à <b>${kbEsc(lieuNom)}</b>.`;
     sections += section(`🧺 ${isDom ? 'Votre commande' : 'Dans votre casier'} (${c.casier.reduce((a, l) => a + l.qty, 0)} article${c.casier.reduce((a, l) => a + l.qty, 0) > 1 ? 's' : ''})`, '#222', '', list(c.casier, l => qte(l) + rem(l)));
-    sections += section('🟣 Dernière minute', '#7c3aed', '', list(c.lm, lmLabel));
+    sections += section('🟣 Dernière minute', '#7c3aed', '', list(c.lm, lmLabel, l => l.lmState === 'non'));
     sections += section('🤲 Hors casier', '#7a3a12', 'À demander au distributeur.', list(c.hors, l => qte(l) + ' <span style="color:#7a3a12">(hors casier)</span>' + rem(l)));
-    if (c.rupt.length) sections += section('🚫 En rupture (non facturé)', '#c62828', '', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`));
+    if (c.rupt.length) sections += section('🚫 En rupture (non facturé)', '#c62828', '', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`, true));
+    sections += totBox();
   }
   const footer = `Paiement débité le jour du retrait, ruptures et remises déduites. Poids ±10 % au même prix.<br>Une question ? Répondez à ce mail ou écrivez à <a href="mailto:contact@kelbongoo.com" style="color:${G}">contact@kelbongoo.com</a>.`;
   return `<!doctype html><html><body style="margin:0;padding:0;background:#f3f1ec;font-family:Arial,Helvetica,sans-serif;color:#222">
@@ -43059,12 +43338,26 @@ function kbMailText(kind, day, c, lieu, hours) {
       arr.forEach(l => L.push('- ' + fn(l)));
     }
   };
-  const q = l => l.repl ? `${l.qty > 1 ? l.qty + ' x ' : ''}${l.repl.to} (REMPLACEMENT de ${l.product}, indisponible)` : `${l.qty > 1 ? l.qty + ' x ' : ''}${l.product}`;
+  const q0 = l => l.repl ? `${l.qty > 1 ? l.qty + ' x ' : ''}${l.repl.to} (REMPLACEMENT de ${l.product}, indisponible)` : `${l.qty > 1 ? l.qty + ' x ' : ''}${l.product}`;
+  const q = l => {
+    const a = kbCmLineAmt(l);
+    return q0(l) + (a.pu ? ` : ${kbCmEur(a.brut)}${a.q > 1 ? ' (' + a.q + ' x ' + kbCmEur(a.pu) + ')' : ''}${a.remise ? ', remise -' + kbCmEur(a.remise) : ''}` : '');
+  };
   sec(c.site === 'DOM' ? 'Votre commande :' : 'Dans votre casier :', c.casier, l => q(l) + (l.rem ? ` (remise -${l.rem.pct}%)` : ''));
   sec('Hors casier (remis par le distributeur) :', c.hors, l => q(l) + ' (hors casier)');
   sec('Dernière minute :', c.lm, l => q(l) + (kind === 'cloture' || l.lmState === 'attente' ? ' - ajouté si reçu' : l.lmState === 'ok' ? ' - reçu, dans votre casier' : l.lmState === 'nd' ? ' - remis par le distributeur selon arrivage' : ' - indisponible, non facturé'));
   sec('En rupture (non facturé) :', c.rupt, q);
-  L.push('', 'Paiement débité le jour du retrait, ruptures et remises déduites.', '', "L'équipe Kelbongoo");
+  {
+    const t = kbCmTotals(kind, c);
+    if (t.brut) {
+      L.push('', `Produits : ${kbCmEur(t.brut)}`);
+      if (t.remise) L.push(`Remises : -${kbCmEur(t.remise)}`);
+      L.push(`TOTAL ESTIMÉ : ${kbCmEur(t.net)}`);
+      if (t.lm) L.push(`+ dernière minute si reçue : ${kbCmEur(t.lm)}`);
+      if (t.rupt) L.push(`Ruptures non facturées : ${kbCmEur(t.rupt)}`);
+    }
+  }
+  L.push('', 'Paiement débité le jour du retrait, ruptures et remises déduites. Poids ±10 %.', '', "L'équipe Kelbongoo");
   return L.join('\n');
 }
 function kbClientMailsBuild(day, data, cfg, nowMs) {

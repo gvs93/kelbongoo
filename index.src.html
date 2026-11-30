@@ -825,7 +825,13 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.04';
+    const APP_VERSION = 'V12.05';
+    // V12.05 — (30/11/2026) 🥖 Distrib › 📒 Carnet › Commande pain : le magasin Pribon du lieu (Pribon Bichat à BIC) COMMANDE LUI-MÊME
+    //   son pain (−/+ en gros, sans passer par la prépa), heure limite 10h la veille (heure de Paris), commande facturée non modifiable,
+    //   bouton « Commander pour le … » vers le prochain jour ouvert. Même document pain_pribon → dispatch pain, commande Brut de Pains,
+    //   facturation et mail du lundi inchangés. Contrôle côté serveur : règle Firestore pain_pribon (lieu du jeton, heure limite, champs).
+    //   + Mails clients (commande préparée + rappel du jour) : prix de vente de chaque ligne, remises en €, ruptures barrées,
+    //   encadré « 💶 Détail du prix » (produits, remises, total estimé, dernière minute si reçue, ruptures non facturées).
     // V12.03 — (27/11/2026) Master › Chiffres › ♻️ Pertes ROB & DLC : bouton 📅 DLC dans le même calendrier (DLC notées à l'inventaire, retraits ROB / partage,
     //   vendus, partis dans les commandes, remises en rayon, liste du matin : qui / quand) + ⚠️ à risque ; ⬇️ Données brutes (Excel, jour / semaine / mois / dates libres) :
     //   LISEZMOI, Evenements, Lots_DLC, DLC_inventaire, Pertes, Journees_DLC, Resume_semaine — lecture seule, fabriqué dans le navigateur du Master (aucun serveur).
@@ -9363,16 +9369,116 @@
     //   📞 Non récupérés · 🧺 Oublis & casiers trompés · 🔁 Retours rolls / dollies / cagettes + consignes ·
     //   🥖 Commande pain (date au choix ; à Bichat : pain Kelbongoo + pain Pribon Bichat) · 📋 Infos du jour.
     // ============================================================
-    function KbPainSuivi({ currentSite }) {
+    // V12.05 — 🏪 Commande de pain d'un magasin Pribon, passée PAR LA BOUTIQUE dans son carnet (plus besoin de la prépa).
+    //   Lecture : get document par document (la distrib n'a pas le droit de lister pain_pribon).
+    //   Écriture : seulement le magasin rattaché au lieu de connexion, avant 10h la veille, jamais une commande facturée
+    //   → tout est revérifié par la règle Firestore (le bouton grisé n'est qu'un confort).
+    function KbPainPribonCarnet({ session, st, day, setDay }) {
+      const showToast = React.useContext(ToastContext);
+      const [doc, setDoc] = React.useState(undefined);   // undefined = chargement · null = pas de commande
+      const [tarif, setTarif] = React.useState({});
+      const [qty, setQty] = React.useState({});
+      const [err, setErr] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+      const [next, setNext] = React.useState([]);
+      const [tick, setTick] = React.useState(0);
+      const docId = `${day}_${st.code}`;
+      const breads = React.useMemo(() => BRUT_DE_PAIN.map(b => ({ key: kbPainKey(b.name), name: b.name, bdp: b.bdp, poids: b.poids, defPrice: b.price })), []);
+      React.useEffect(() => { const t = setInterval(() => setTick(x => x + 1), 30000); return () => clearInterval(t); }, []);
+      React.useEffect(() => {
+        let stop = false; setDoc(undefined); setErr('');
+        (async () => {
+          try {
+            const [d, t] = await Promise.all([storage.getDoc('pain_pribon', docId), storage.getDoc('pain_pribon', 'tarif').catch(() => null)]);
+            if (stop) return;
+            setDoc(d); setTarif((t && t.prices) || {});
+            const q = {}; ((d && d.lines) || []).forEach(l => { q[l.key] = l.qty; }); setQty(q);
+          } catch (e) { if (!stop) { setErr(e.message || String(e)); setDoc(null); } }
+          const up = [];
+          for (let i = 1; i <= 10; i++) { const d2 = addDays(day, i); try { const x = await storage.getDoc('pain_pribon', `${d2}_${st.code}`); if (x && (x.lines || []).some(l => l.qty > 0)) up.push({ day: d2, nb: x.nb || x.lines.reduce((t, l) => t + (l.qty || 0), 0) }); } catch (_) {} }
+          if (!stop) setNext(up);
+        })();
+        return () => { stop = true; };
+      }, [docId]);
+      const deadline = kbPainPribonDeadline(day);
+      const open = Date.now() < deadline; void tick;
+      const invoiced = !!(doc && doc.invoiced);
+      const canEdit = open && !invoiced && doc !== undefined && !err;
+      const priceOf = (b) => tarif[b.key] != null ? Number(tarif[b.key]) || 0 : (b.defPrice || 0);
+      const extra = ((doc && doc.lines) || []).filter(l => !breads.some(b => b.key === l.key)).map(l => ({ key: l.key, name: l.name, bdp: kbProdName(l.name), extraPrice: l.price }));
+      const list = [...breads, ...extra];
+      const nb = list.reduce((t, b) => t + (Number(qty[b.key]) || 0), 0);
+      const saved = (doc && doc.lines) || [];
+      const dirty = list.some(b => (Number(qty[b.key]) || 0) !== ((saved.find(l => l.key === b.key) || {}).qty || 0));
+      const addQ = (k, d) => setQty(q => ({ ...q, [k]: Math.max(0, Math.min(99, (Number(q[k]) || 0) + d)) }));
+      const fmtDl = new Date(deadline).toLocaleString('fr-FR', { timeZone: 'Europe/Paris', weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+      const nextOpen = !open ? kbPainPribonNextDay(st.site) : null;
+      const save = async () => {
+        if (!canEdit) return;
+        const lines = list.filter(b => (Number(qty[b.key]) || 0) > 0).map(b => ({ key: b.key, name: b.name, producer: 'Brut de pain', qty: Number(qty[b.key]) || 0, price: Math.round((b.extraPrice != null ? b.extraPrice : priceOf(b)) * 100) / 100 }));
+        setBusy(true);
+        try {
+          if (!lines.length) {
+            if (doc) { await storage.deleteDoc('pain_pribon', docId); setDoc(null); showToast('Commande de pain annulée'); }
+            return;
+          }
+          const c = window.__kbClaims || {};
+          const data = { type: 'order', date: day, store: st.code, storeName: st.label, lines, nb: lines.reduce((t, l) => t + l.qty, 0),
+            total: Math.round(lines.reduce((t, l) => t + l.qty * l.price, 0) * 100) / 100,
+            by: String(c.kbName || session.name || 'Boutique').slice(0, 60), byUid: c.uid || '', at: new Date().toISOString(), invoiced: false, src: 'distrib' };
+          await storage.setDoc('pain_pribon', docId, data, { replace: true });
+          setDoc({ id: docId, ...data });
+          showToast(`✓ ${data.nb} pain${data.nb > 1 ? 's' : ''} commandé${data.nb > 1 ? 's' : ''} pour le ${formatDateShort(day)}`);
+        } catch (e) {
+          const m = e.message || String(e);
+          showToast(/permission/i.test(m) ? '⛔ Refusé : heure limite passée ou commande déjà facturée' : 'Erreur : ' + m);
+        } finally { setBusy(false); }
+      };
+      return (
+        <div style={{ background: '#e8f5e9', border: '2px solid #2e7d32', borderRadius: 14, padding: '12px 14px' }}>
+          <div style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>🏪 Pain {st.label.replace(/^PRIBON/i, 'Pribon').replace(/BICHAT/, 'Bichat')} {nb > 0 && <span style={{ fontSize: 24, color: '#1b5e20' }}>· {nb}</span>}</div>
+          <div style={{ fontSize: 15, marginBottom: 8, color: open ? '#1b5e20' : 'var(--danger)', fontWeight: 700 }}>
+            {invoiced ? <>🔒 Commande facturée</> : open ? <>⏰ À commander avant {fmtDl}</> : <>🔒 Commande close (heure limite : 10h la veille)</>}
+          </div>
+          {err ? <div style={{ color: 'var(--danger)', fontSize: 14 }}>Lecture impossible : {err}</div>
+            : doc === undefined ? <div style={{ color: 'var(--ink-mute)' }}>Chargement…</div>
+            : <>
+              {invoiced && <div className="alert-info" style={{ fontSize: 14, marginBottom: 6 }}>🔒 Commande facturée : plus modifiable.</div>}
+              {(canEdit ? list : list.filter(b => (Number(qty[b.key]) || 0) > 0)).map(b => {
+                const q = Number(qty[b.key]) || 0;
+                return (
+                  <div key={b.key} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px solid #c8e6c9', background: q && canEdit ? '#f1f8e9' : 'transparent' }}>
+                    {!canEdit && <KbQty q={q} big />}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 18, fontWeight: 700 }}>🍞 {b.bdp || kbProdName(b.name)}{b.poids ? <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink-mute)' }}> · {b.poids}</span> : null}</div>
+                    </div>
+                    {canEdit && <>
+                      <button disabled={!q || busy} onClick={() => addQ(b.key, -1)} aria-label="moins" style={{ width: 52, height: 52, fontSize: 28, fontWeight: 800, borderRadius: 12, border: '2px solid #a5d6a7', background: '#fff' }}>−</button>
+                      <div style={{ width: 46, textAlign: 'center', fontSize: 26, fontWeight: 900, color: q ? '#1b5e20' : '#bbb' }}>{q}</div>
+                      <button disabled={busy} onClick={() => addQ(b.key, 1)} aria-label="plus" style={{ width: 52, height: 52, fontSize: 28, fontWeight: 800, borderRadius: 12, border: 'none', background: '#2e7d32', color: '#fff' }}>+</button>
+                    </>}
+                  </div>);
+              })}
+              {!canEdit && !nb && <div style={{ color: 'var(--ink-mute)', fontSize: 15 }}>Pas de commande de pain pour ce jour.</div>}
+              {canEdit && <button className="btn-primary btn-lg" disabled={busy || !dirty} onClick={save}
+                style={{ marginTop: 10, width: '100%', fontSize: 19, padding: 16, background: dirty ? '#2e7d32' : '#9e9e9e', borderColor: dirty ? '#2e7d32' : '#9e9e9e' }}>
+                {busy ? 'Enregistrement…' : !dirty ? (doc ? '✓ Commande enregistrée' : 'Choisis les pains avec +') : nb ? `💾 Commander ${nb} pain${nb > 1 ? 's' : ''}` : '🗑️ Annuler la commande'}
+              </button>}
+              {doc && doc.by && <div style={{ fontSize: 13, color: 'var(--ink-mute)', marginTop: 6 }}>Commandé par {doc.by}{doc.at ? ' · ' + new Date(doc.at).toLocaleString('fr-FR', { timeZone: 'Europe/Paris', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''}</div>}
+            </>}
+          {nextOpen && nextOpen !== day && <button className="btn-secondary" style={{ marginTop: 10, width: '100%', fontSize: 17, fontWeight: 800 }} onClick={() => setDay(nextOpen)}>🥖 Commander pour le {formatDateShort(nextOpen)} →</button>}
+          {next.length > 0 && <div style={{ marginTop: 10 }}><div style={{ fontSize: 14, fontWeight: 700 }}>📅 Déjà commandé pour les jours suivants :</div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>{next.map(n => <button key={n.day} className="btn-secondary" style={{ width: 'auto' }} onClick={() => setDay(n.day)}>{formatDateShort(n.day)} · {n.nb} pain(s)</button>)}</div></div>}
+        </div>);
+    }
+    function KbPainSuivi({ currentSite, session }) {
       const [day, setDay] = React.useState(() => { try { return activeDay(); } catch (_) { return todayKey(); } });
       const [kbg, setKbg] = React.useState(null);
-      const [pri, setPri] = React.useState(null);
-      const [next, setNext] = React.useState([]);
       const [err, setErr] = React.useState('');
       const [showCli, setShowCli] = React.useState(false);
-      const isBic = currentSite === 'BIC';
+      const priStores = PRIBON_STORES.filter(x => x.site === currentSite);
       React.useEffect(() => {
-        let stop = false; setKbg(null); setPri(null); setErr('');
+        let stop = false; setKbg(null); setErr('');
         (async () => {
           try {
             const od = await storage.getDoc(`day_${day}_orders`, 'data').catch(() => null);
@@ -9385,21 +9491,11 @@
             });
             if (!stop) setKbg({ loaded: !!od, tot: Object.entries(tot).sort((a, b) => a[0].localeCompare(b[0], 'fr')), cli: cli.sort((a, b) => String(a.name).localeCompare(String(b.name), 'fr')) });
           } catch (e) { if (!stop) setErr(e.message || String(e)); }
-          if (isBic) {
-            try {
-              const d = await storage.getDoc('pain_pribon', `${day}_PRIBIC`);
-              if (!stop) setPri(d || { lines: [] });
-              const up = [];
-              for (let i = 1; i <= 10; i++) { const d2 = addDays(day, i); try { const x = await storage.getDoc('pain_pribon', `${d2}_PRIBIC`); if (x && (x.lines || []).some(l => l.qty > 0)) up.push({ day: d2, nb: x.nb || x.lines.reduce((t, l) => t + (l.qty || 0), 0) }); } catch (_) {} }
-              if (!stop) setNext(up);
-            } catch (e) { if (!stop) { setPri({ err: e.message || String(e) }); } }
-          }
         })();
         return () => { stop = true; };
       }, [day, currentSite]);
       const box = (bg, bd) => ({ background: bg, border: '2px solid ' + bd, borderRadius: 14, padding: '12px 14px' });
       const nbK = kbg ? kbg.tot.reduce((t, x) => t + x[1], 0) : 0;
-      const priLines = pri && !pri.err ? (pri.lines || []).filter(l => l.qty > 0) : [];
       return (
         <div className="stack">
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -9419,23 +9515,14 @@
                   <button className="btn-ghost" style={{ marginTop: 6 }} onClick={() => setShowCli(v => !v)}>{showCli ? '▲ Masquer' : '▼ Voir'} par client ({kbg.cli.length})</button>
                   {showCli && kbg.cli.map((c, i) => <div key={i} style={{ fontSize: 15, padding: '4px 0' }}><b>{c.name}</b> : {c.items.map(it => (parseInt(it.qty, 10) || 1) + '× ' + kbProdName(it.produit || it.name || '')).join(', ')}</div>)}</>}
           </div>
-          {isBic && <div style={box('#e8f5e9', '#2e7d32')}>
-            <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 6 }}>🏪 Pain Pribon Bichat {priLines.length ? <span style={{ fontSize: 22, color: '#1b5e20' }}>· {priLines.reduce((t, l) => t + (l.qty || 0), 0)}</span> : null}</div>
-            {!pri ? <div style={{ color: 'var(--ink-mute)' }}>Chargement…</div>
-              : pri.err ? <div style={{ color: 'var(--danger)', fontSize: 14 }}>Lecture impossible : {pri.err}{/permission/i.test(pri.err) ? ' (droit de lecture « pain_pribon » à ouvrir pour la distrib)' : ''}</div>
-              : !priLines.length ? <div style={{ color: 'var(--ink-mute)' }}>Pas de commande Pribon pour ce jour.</div>
-              : priLines.map((l, i) => <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 0', borderBottom: '1px solid #c8e6c9' }}><KbQty q={l.qty} big /><span style={{ fontSize: 17, fontWeight: 600 }}>{kbProdName(l.name || l.key || '')}</span></div>)}
-            {pri && pri.by && <div style={{ fontSize: 12, color: 'var(--ink-mute)', marginTop: 6 }}>Commandé par {pri.by}{pri.at ? ' · ' + new Date(pri.at).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : ''}</div>}
-            {next.length > 0 && <div style={{ marginTop: 10 }}><div style={{ fontSize: 14, fontWeight: 700 }}>📅 Commandes Pribon déjà passées pour les jours suivants :</div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>{next.map(n => <button key={n.day} className="btn-secondary" style={{ width: 'auto' }} onClick={() => setDay(n.day)}>{formatDateShort(n.day)} · {n.nb} pain(s)</button>)}</div></div>}
-          </div>}
+          {priStores.map(st => <KbPainPribonCarnet key={st.code} session={session} st={st} day={day} setDay={setDay} />)}
         </div>);
     }
     const KB_CARNET = [
       { k: 'nonrecup', ic: '📞', t: 'Non récupérés', d: 'Commandes pas venues chercher : relances, retour PDP' },
       { k: 'oublis', ic: '🧺', t: 'Casiers oubliés & erreurs client', d: 'Produits oubliés dans un casier · casier / cagette pris par erreur' },
       { k: 'retours', ic: '🔁', t: 'Retours rolls · dollies · cagettes & consignes', d: 'Ce que le chauffeur doit reprendre · consignes rendues' },
-      { k: 'pain', ic: '🥖', t: 'Commande pain', d: 'Les pains du jour (ou d\'une autre date)' },
+      { k: 'pain', ic: '🥖', t: 'Commande pain', d: 'Les pains du jour · commande du pain Pribon (avant 10h la veille)' },
       { k: 'infos', ic: '📋', t: 'Infos du jour', d: 'Messages et consignes de la journée' },
       // V11.83 — température (sortie de la barre du bas) + message au bureau (sorti des Infos du jour)
       { k: 'temp', ic: '🌡️', t: 'Température', d: 'Relevés du frigo / de la chambre froide', boutique: true },
@@ -9471,7 +9558,7 @@
             {oubTab === 'swaps' ? <SwapSubPage session={session} currentSite={currentSite} swaps={swaps} /> : <OublisSubPage session={session} currentSite={currentSite} forgottens={forg} consumersByEmail={consumersByEmail} />}
           </>}
           {sec === 'retours' && <><KbRollsReturnCard session={session} site={currentSite} /><ConsignesPage session={session} currentSite={currentSite} orders={orders} isClosed={isClosed} consumersByEmail={consumersByEmail} /></>}
-          {sec === 'pain' && <KbPainSuivi currentSite={currentSite} />}
+          {sec === 'pain' && <KbPainSuivi currentSite={currentSite} session={session} />}
           {sec === 'infos' && <InfosPage session={session} currentSite={currentSite} />}
           {sec === 'temp' && <TemperaturePage session={session} currentSite={currentSite} />}
           {sec === 'bureau' && <DistribMessageCard session={session} currentSite={currentSite} />}
@@ -19333,7 +19420,26 @@
     //   • 'tarif' = { prices: { key: prix € } }  (prix proposé par défaut = prix d'achat catalogue)
     // La commande s'ajoute au dispatch pain (lieu « PRIBON BICHAT ») et au récap général.
     // ════════════════════════════════════════════════════════════════
-    const PRIBON_STORES = [{ code: 'PRIBIC', label: 'PRIBON BICHAT', short: 'PRIBON' }];
+    // V12.05 — `site` = lieu de distribution où la boutique commande elle-même (Distrib › Carnet › Commande pain).
+    //   ⚠️ Ajouter un magasin = l'ajouter ici ET dans la table priSiteOf() de la règle Firestore pain_pribon.
+    const PRIBON_STORES = [{ code: 'PRIBIC', label: 'PRIBON BICHAT', short: 'PRIBON', site: 'BIC' }];
+    // V12.05 — heure limite de commande du pain Pribon : 10h (heure de Paris) la VEILLE du jour de livraison.
+    //   Même règle contrôlée côté serveur (règle Firestore pain_pribon) : l'écran ne fait qu'afficher.
+    function kbPainPribonDeadline(day) {
+      const veille = addDays(day, -1);
+      for (const h of [8, 9]) { // 10h Paris = 08:00 UTC (été) ou 09:00 UTC (hiver)
+        const ms = Date.parse(veille + 'T' + String(h).padStart(2, '0') + ':00:00Z');
+        const p = kbParisParts(ms); if (p.ymd === veille && p.hh === '10') return ms;
+      }
+      return Date.parse(veille + 'T09:00:00Z');
+    }
+    function kbPainPribonOpen(day) { return Date.now() < kbPainPribonDeadline(day); }
+    // Prochain jour de livraison encore commandable pour le lieu (distribution du lieu + avant l'heure limite)
+    function kbPainPribonNextDay(site) {
+      let d = addDays(todayKey(), 1);
+      for (let i = 0; i < 21; i++) { if (sitesForDate(d).includes(site) && kbPainPribonOpen(d)) return d; d = addDays(d, 1); }
+      return null;
+    }
     // Pains Brut de Pain commandables pour les magasins Pribon (tarif Brut de Pain, modifiable dans l'appli)
     const BRUT_DE_PAIN = [
       { bdp: 'Brioche tressée',    name: 'Brioche tressée',                      poids: '470 g',  price: 5.90 },
@@ -21525,7 +21631,7 @@
         if (!c.firstname) c.firstname = String(o.firstname || '').trim() || (kbSplitName ? (kbSplitName(o).firstname || '') : '');
         if (!c.slot && o.slot) c.slot = o.slot;
         ((o.casiersFrais && o.casiersFrais.length) ? o.casiersFrais : (o.casiersSec || [])).forEach(n => { const v = String(n).trim(); if (v && !c.jsonCas.includes(v)) c.jsonCas.push(v); });
-        (o.items || []).forEach(it => c.items.push({ product: it.produit || '(produit)', producer: it.producteur || '', qty: it.qty || 1, cat: it.cat || DISPATCH_TYPE[it.dispatchType] || 'frais', type: it.type || it.format || '' }));
+        (o.items || []).forEach(it => c.items.push({ product: it.produit || '(produit)', producer: it.producteur || '', qty: it.qty || 1, cat: it.cat || DISPATCH_TYPE[it.dispatchType] || 'frais', type: it.type || it.format || '', pu: Number(it.consumer_price) || 0 })); // V12.05 — pu = prix de vente TTC unitaire (centimes)
       });
       const lmIdx = {}; (lastmin || []).forEach(l => { const k = kbNorm(l.produit); (lmIdx[k] = lmIdx[k] || []).push(l); });
       return Object.values(by).filter(c => c.items.length).map(c => {
@@ -21611,13 +21717,46 @@
       const corps = x.closed ? `Le lieu est exceptionnellement <b>fermé</b> le ${kbEsc(kbCmDate(day))}.` : `Le ${kbEsc(kbCmDate(day))}, retrait <b style="font-size:24px">${kbEsc(x.hours)}</b>${x.usual && x.usual !== x.hours ? `<br><span style="font-size:15px">au lieu de ${kbEsc(x.usual)} habituellement</span>` : ''}`;
       return `<tr><td style="padding:16px 22px 0"><div style="background:#fff3e0;border:4px solid #ef6c00;border-radius:14px;padding:14px 16px;text-align:center;color:#7a3300"><div style="font-size:22px;font-weight:900;color:#e65100;letter-spacing:.5px">${titre}</div><div style="font-size:18px;margin-top:6px;line-height:1.4">${corps}</div>${x.note ? `<div style="font-size:15px;margin-top:6px;color:#555">${kbEsc(x.note)}</div>` : ''}</div></td></tr>`;
     }
+    // V12.05 — Montants du mail client (centimes) : prix de vente × quantité, remise de prépa (sur n articles ou tous),
+    //   ruptures non facturées, dernière minute comptée seulement si reçue (rappel du jour). Total ESTIMÉ (poids ±10 %).
+    function kbCmLineAmt(l) {
+      const pu = Number(l.pu) || 0, q = Number(l.qty) || 1;
+      const brut = pu * q;
+      const remN = l.rem ? (l.rem.n && l.rem.n < q ? l.rem.n : q) : 0;
+      const remise = l.rem ? Math.round(pu * remN * (Number(l.rem.pct) || 0) / 100) : 0;
+      return { pu, q, brut, remise, net: brut - remise };
+    }
+    function kbCmTotals(kind, c) {
+      const sum = (arr, f) => arr.reduce((t, l) => t + f(kbCmLineAmt(l)), 0);
+      const lmIn = kind === 'cloture' ? [] : c.lm.filter(l => l.lmState === 'ok');
+      const lmMaybe = kind === 'cloture' ? c.lm : c.lm.filter(l => l.lmState === 'attente' || l.lmState === 'nd');
+      const fact = [...c.casier, ...c.hors, ...lmIn];
+      const missing = fact.some(l => !(Number(l.pu) > 0));
+      return { brut: sum(fact, a => a.brut), remise: sum(fact, a => a.remise), net: sum(fact, a => a.net),
+        rupt: sum(c.rupt, a => a.brut), lm: sum(lmMaybe, a => a.brut), missing };
+    }
+    const kbCmEur = (cents) => ((cents || 0) / 100).toFixed(2).replace('.', ',') + ' €';
     function kbMailHtml(kind, day, c, lieu, hours) {
       const G = '#2e7d32', jour = kbCmDate(day);
       const first = c.firstname || String(c.name).split(' ')[0];
       const lieuNom = (lieu && lieu.name) || SITE_NAMES[c.site] || c.site;
       const qte = (l) => l.repl ? `${l.qty > 1 ? `<b>${l.qty} ×</b> ` : ''}<b>${kbEsc(l.repl.to)}</b> <span style="display:inline-block;background:#ea580c;color:#fff;font-weight:800;font-size:12px;border-radius:6px;padding:1px 6px">🔄 REMPLACEMENT</span><br><span style="color:#9a3412;font-size:13px">à la place de <s>${kbEsc(l.product)}</s> (indisponible)</span>` : `${l.qty > 1 ? `<b>${l.qty} ×</b> ` : ''}${kbEsc(l.product)}${l.type ? ` <span style="color:#777">· ${kbEsc(l.type)}</span>` : ''}`;
       const rem = (l) => l.rem ? ` <span style="color:#a3125b;font-weight:700">· remise -${l.rem.pct}%${l.rem.n ? ' sur ' + l.rem.n : ''}${l.rem.reason ? ' (' + kbEsc(l.rem.reason) + ')' : ''}</span>` : '';
-      const list = (arr, fn) => arr.map(l => `<tr><td style="padding:7px 0;border-bottom:1px solid #eee;font-size:15px;line-height:1.35">${fn(l)}</td></tr>`).join('');
+      // V12.05 — prix de vente à droite de chaque ligne (barré si rupture / non reçu), remise en € sous le prix
+      const prix = (l, off) => { const a = kbCmLineAmt(l); if (!a.pu) return ''; const st = off ? 'text-decoration:line-through;color:#999' : 'color:#222';
+        return `<div style="${st};font-weight:700;white-space:nowrap">${kbCmEur(a.brut)}</div>${a.q > 1 ? `<div style="font-size:12px;color:#888;white-space:nowrap">${a.q} × ${kbCmEur(a.pu)}</div>` : ''}${!off && a.remise ? `<div style="font-size:13px;color:#a3125b;font-weight:700;white-space:nowrap">− ${kbCmEur(a.remise)}</div>` : ''}`; };
+      const list = (arr, fn, off) => arr.map(l => `<tr><td style="padding:7px 0;border-bottom:1px solid #eee;font-size:15px;line-height:1.35">${fn(l)}</td><td style="padding:7px 0 7px 10px;border-bottom:1px solid #eee;font-size:15px;text-align:right;vertical-align:top">${prix(l, typeof off === 'function' ? off(l) : !!off)}</td></tr>`).join('');
+      const tot = kbCmTotals(kind, c);
+      const totBox = () => { if (!tot.brut && !tot.rupt) return '';
+        const row = (lab, val, st) => `<tr><td style="padding:3px 0;font-size:15px;${st || ''}">${lab}</td><td style="padding:3px 0;font-size:15px;text-align:right;white-space:nowrap;${st || ''}">${val}</td></tr>`;
+        return `<tr><td style="padding:18px 0 0"><div style="background:#f7f7f2;border:2px solid #ddd;border-radius:12px;padding:12px 14px"><div style="font-size:16px;font-weight:800;margin-bottom:6px">💶 Détail du prix</div><table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse">`
+          + row('Produits', kbCmEur(tot.brut))
+          + (tot.remise ? row('Remises', '− ' + kbCmEur(tot.remise), 'color:#a3125b;font-weight:700') : '')
+          + `<tr><td colspan="2" style="border-top:1px solid #ccc;padding-top:6px"></td></tr>`
+          + row('<b>Total estimé</b>', `<b style="font-size:22px;color:${G}">${kbCmEur(tot.net)}</b>`)
+          + (tot.lm ? row('+ dernière minute, si reçue', '+ ' + kbCmEur(tot.lm), 'color:#7c3aed;font-size:13px') : '')
+          + (tot.rupt ? row('Ruptures (non facturées)', `<s>${kbCmEur(tot.rupt)}</s>`, 'color:#999;font-size:13px') : '')
+          + `</table><div style="font-size:12px;color:#777;margin-top:6px">Prix de vente TTC. Montant final débité le jour du retrait (poids réels ±10 %${tot.missing ? ', certains prix non connus ici' : ''}).</div></div></td></tr>`; };
       const section = (title, color, sub, rows) => rows ? `<tr><td style="padding:18px 0 4px"><div style="font-size:16px;font-weight:800;color:${color}">${title}</div>${sub ? `<div style="font-size:13px;color:#666;margin-top:2px">${sub}</div>` : ''}<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:6px">${rows}</table></td></tr>` : '';
       const isDom = c.site === 'DOM';
       const horaire = hours ? `${hours.start.replace(':', 'h')} – ${hours.end.replace(':', 'h')}` : '';
@@ -21640,7 +21779,7 @@
 <tr><td style="background:#c62828;padding:16px 22px;color:#fff;font-size:22px;font-weight:900">🥬 Kelbongoo<div style="font-size:15px;font-weight:700;opacity:.95;margin-top:2px">Votre commande du ${kbEsc(jour)} n'est pas disponible</div></td></tr>
 <tr><td style="padding:20px 22px 4px;font-size:16px;line-height:1.5">Bonjour ${kbEsc(first)},<br><br>Nous sommes désolés : ${nR > 1 ? 'les produits de votre commande sont' : 'le produit de votre commande est'} <b>en rupture</b> pour le <b>${kbEsc(jour)}</b>.</td></tr>
 <tr><td style="padding:14px 22px"><div style="border:3px solid #c62828;border-radius:14px;padding:16px;text-align:center;background:#fdecec"><div style="font-size:26px;font-weight:900;color:#c62828">🚫 Rien à retirer</div><div style="font-size:17px;font-weight:700;color:#333;margin-top:6px">Inutile de vous déplacer${isDom ? ' : aucune livraison' : ''}.<br>Rien ne vous sera débité.</div></div></td></tr>
-<tr><td style="padding:0 22px"><table width="100%" cellpadding="0" cellspacing="0">${section('🚫 En rupture', '#c62828', 'Non disponibles : non facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`))}</table></td></tr>
+<tr><td style="padding:0 22px"><table width="100%" cellpadding="0" cellspacing="0">${section('🚫 En rupture', '#c62828', 'Non disponibles : non facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`, true))}</table></td></tr>
 <tr><td style="padding:22px;font-size:12px;color:#777;line-height:1.5">Une question ? Répondez à ce mail ou écrivez à <a href="mailto:contact@kelbongoo.com" style="color:${G}">contact@kelbongoo.com</a>.<br><br>À très vite,<br><b>L'équipe Kelbongoo</b></td></tr>
 </table></td></tr></table></body></html>`;
       }
@@ -21655,16 +21794,18 @@
         sections += section(`🧺 Dans votre casier (${c.casier.reduce((a, l) => a + l.qty, 0)} article${c.casier.reduce((a, l) => a + l.qty, 0) > 1 ? 's' : ''})`, '#222', '', list(c.casier, l => qte(l) + rem(l)));
         sections += section('🤲 Hors casier', '#7a3a12', 'Remis en main propre par le distributeur.', list(c.hors, l => qte(l) + ' <span style="color:#7a3a12">(hors casier)</span>' + rem(l)));
         sections += section('🟣 Dernière minute (probable)', '#7c3aed', 'Produits attendus le jour de la distribution : ajoutés s\'ils arrivent, sinon non facturés.', list(c.lm, lmLabel));
-        sections += section('🚫 En rupture', '#c62828', 'Non disponibles : ils ne vous seront pas facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`));
+        sections += section('🚫 En rupture', '#c62828', 'Non disponibles : ils ne vous seront pas facturés.', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`, true));
+        sections += totBox();
       } else {
         intro = isDom
           ? `Bonjour ${kbEsc(first)},<br><br>Votre commande Kelbongoo est livrée <b>aujourd'hui</b>${horaire ? ` entre <b>${horaire}</b>` : ''}.`
           : `Bonjour ${kbEsc(first)},<br><br>Votre commande vous attend <b>aujourd'hui</b>${horaire ? ` entre <b>${horaire}</b>` : ''} à <b>${kbEsc(lieuNom)}</b>.`;
         // V10.80 — le rappel du jour reprend le détail complet de la commande
         sections += section(`🧺 ${isDom ? 'Votre commande' : 'Dans votre casier'} (${c.casier.reduce((a, l) => a + l.qty, 0)} article${c.casier.reduce((a, l) => a + l.qty, 0) > 1 ? 's' : ''})`, '#222', '', list(c.casier, l => qte(l) + rem(l)));
-        sections += section('🟣 Dernière minute', '#7c3aed', '', list(c.lm, lmLabel));
+        sections += section('🟣 Dernière minute', '#7c3aed', '', list(c.lm, lmLabel, l => l.lmState === 'non'));
         sections += section('🤲 Hors casier', '#7a3a12', 'À demander au distributeur.', list(c.hors, l => qte(l) + ' <span style="color:#7a3a12">(hors casier)</span>' + rem(l)));
-        if (c.rupt.length) sections += section('🚫 En rupture (non facturé)', '#c62828', '', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`));
+        if (c.rupt.length) sections += section('🚫 En rupture (non facturé)', '#c62828', '', list(c.rupt, l => `<span style="text-decoration:line-through;color:#999">${qte(l)}</span>`, true));
+        sections += totBox();
       }
       const footer = `Paiement débité le jour du retrait, ruptures et remises déduites. Poids ±10 % au même prix.<br>Une question ? Répondez à ce mail ou écrivez à <a href="mailto:contact@kelbongoo.com" style="color:${G}">contact@kelbongoo.com</a>.`;
       return `<!doctype html><html><body style="margin:0;padding:0;background:#f3f1ec;font-family:Arial,Helvetica,sans-serif;color:#222">
@@ -21692,12 +21833,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (c.site !== 'DOM') L.push(`CASIER${c.casiers.length > 1 ? 'S' : ''} : ${c.casiers.join(' · ') || '-'}`, `Lieu : ${(lieu && lieu.name) || c.site} (${c.site})${lieu && lieu.adresse ? ' - ' + lieu.adresse : ''}${horaire ? ' - ' + horaire : ''}`);
       { const x = kbCmExc(lieu, day, c.site); if (x) L.splice(2, 0, x.closed ? `!!! ATTENTION : LIEU FERMÉ le ${kbCmDate(day)} !!!` : `!!! ATTENTION · HORAIRE EXCEPTIONNEL le ${kbCmDate(day)} : ${x.hours}${x.usual && x.usual !== x.hours ? ' (au lieu de ' + x.usual + ')' : ''} !!!${x.note ? ' ' + x.note : ''}`, ''); }
       const sec = (t, arr, fn) => { if (arr.length) { L.push('', t); arr.forEach(l => L.push('- ' + fn(l))); } };
-      const q = (l) => l.repl ? `${l.qty > 1 ? l.qty + ' x ' : ''}${l.repl.to} (REMPLACEMENT de ${l.product}, indisponible)` : `${l.qty > 1 ? l.qty + ' x ' : ''}${l.product}`;
+      const q0 = (l) => l.repl ? `${l.qty > 1 ? l.qty + ' x ' : ''}${l.repl.to} (REMPLACEMENT de ${l.product}, indisponible)` : `${l.qty > 1 ? l.qty + ' x ' : ''}${l.product}`;
+      const q = (l) => { const a = kbCmLineAmt(l); return q0(l) + (a.pu ? ` : ${kbCmEur(a.brut)}${a.q > 1 ? ' (' + a.q + ' x ' + kbCmEur(a.pu) + ')' : ''}${a.remise ? ', remise -' + kbCmEur(a.remise) : ''}` : ''); }; // V12.05 — prix
       sec(c.site === 'DOM' ? 'Votre commande :' : 'Dans votre casier :', c.casier, l => q(l) + (l.rem ? ` (remise -${l.rem.pct}%)` : '')); // V10.80 — aussi dans le rappel
       sec('Hors casier (remis par le distributeur) :', c.hors, l => q(l) + ' (hors casier)');
       sec('Dernière minute :', c.lm, l => q(l) + (kind === 'cloture' || l.lmState === 'attente' ? ' - ajouté si reçu' : l.lmState === 'ok' ? ' - reçu, dans votre casier' : l.lmState === 'nd' ? ' - remis par le distributeur selon arrivage' : ' - indisponible, non facturé'));
       sec('En rupture (non facturé) :', c.rupt, q);
-      L.push('', 'Paiement débité le jour du retrait, ruptures et remises déduites.', '', "L'équipe Kelbongoo");
+      { const t = kbCmTotals(kind, c); if (t.brut) { L.push('', `Produits : ${kbCmEur(t.brut)}`); if (t.remise) L.push(`Remises : -${kbCmEur(t.remise)}`); L.push(`TOTAL ESTIMÉ : ${kbCmEur(t.net)}`); if (t.lm) L.push(`+ dernière minute si reçue : ${kbCmEur(t.lm)}`); if (t.rupt) L.push(`Ruptures non facturées : ${kbCmEur(t.rupt)}`); } } // V12.05
+      L.push('', 'Paiement débité le jour du retrait, ruptures et remises déduites. Poids ±10 %.', '', "L'équipe Kelbongoo");
       return L.join('\n');
     }
 
