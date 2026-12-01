@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.05) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.06) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.05';
+const APP_VERSION = 'V12.06';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -901,7 +901,8 @@ const KB_DLC_RULES_DEFAULT = {
   }],
   checkDow: [2, 3, 4, 5],
   anticipe: true,
-  robTot: true
+  robTot: true,
+  navJour: true
 };
 function kbDlcRulesNorm(r) {
   const d = KB_DLC_RULES_DEFAULT;
@@ -935,10 +936,17 @@ function kbDlcRulesNorm(r) {
     checkDow,
     anticipe: r.anticipe === undefined ? d.anticipe : !!r.anticipe,
     robTot: r.robTot === undefined ? d.robTot : !!r.robTot,
+    navJour: r.navJour === undefined ? d.navJour : !!r.navJour,
     pdpRet,
     updatedBy: r.updatedBy || '',
     updatedAt: r.updatedAt || ''
   };
+}
+function kbNavDayOk(d, dlc) {
+  return d < dlc || !!(_kbDlcRules && _kbDlcRules.navJour) && d.getTime() === dlc.getTime();
+}
+function kbNavJour() {
+  return !!(_kbDlcRules && _kbDlcRules.navJour);
 }
 function kbNavLabel(n) {
   return `${KB_DOW_FR[n.dow]} ${n.hour}h${n.min ? String(n.min).padStart(2, '0') : ''}`;
@@ -1105,7 +1113,7 @@ function lastNavetteBeforeDLC(dlcKey, now) {
     for (const nav of navs) {
       const dep = new Date(d);
       dep.setHours(nav.hour, nav.min || 0, 0, 0);
-      if (dep > now && d < dlc) {
+      if (dep > now && kbNavDayOk(d, dlc)) {
         best = {
           date: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`,
           label: nav.label,
@@ -1124,7 +1132,7 @@ function kbFirstNavetteBeforeDLC(dlcKey, now) {
     const d = new Date(now);
     d.setHours(0, 0, 0, 0);
     d.setDate(d.getDate() + i);
-    if (d >= dlc) break;
+    if (!kbNavDayOk(d, dlc)) break;
     for (const nav of NAVETTE_ROB.filter(n => n.dow === d.getDay())) {
       const dep = new Date(d);
       dep.setHours(nav.hour, nav.min || 0, 0, 0);
@@ -1143,7 +1151,8 @@ function kbRouteRetrait(dlcKey, now) {
     navette: null,
     reason: 'DLC inconnue → partage équipe'
   };
-  if (dlcDaysLeft(dlcKey, todayKey()) <= 0) return {
+  const dl = dlcDaysLeft(dlcKey, todayKey());
+  if (dl < 0 || dl === 0 && !kbNavJour()) return {
     dest: 'partage',
     navette: null,
     reason: "DLC aujourd'hui ou dépassée → partage équipe"
@@ -1169,7 +1178,7 @@ function routeByDLC(dlcKey, now) {
   const today = new Date(now);
   today.setHours(0, 0, 0, 0);
   const dlc = new Date(dlcKey + 'T00:00:00');
-  if (dlc <= today) return {
+  if (dlc < today || dlc.getTime() === today.getTime() && !kbNavJour()) return {
     dest: 'partage',
     navette: null,
     reason: "DLC aujourd'hui ou dépassée → partage équipe"
@@ -1194,7 +1203,7 @@ function routeReturn(dlcKey, now) {
     navette: null,
     reason: 'DLC non renseignée — à vérifier, sinon remise en rayon'
   };
-  if (days <= 0) return {
+  if (days < 0 || days === 0 && !kbNavJour()) return {
     dest: 'partage',
     navette: null,
     reason: 'DLC dépassée → partage équipe'
@@ -1666,6 +1675,43 @@ function kbPrepReset() {
     }
   };
 })();
+function kbRobDlcJourSync(id, x) {
+  try {
+    const safe = v => String(v || '').replace(/[.#$\[\]\/]/g, '_').slice(0, 120);
+    const nav = x && x.nav,
+      dlc = x && x.dlc;
+    const okDay = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+    const prev = x && x.prevNav;
+    const base = 'https://' + KB_PREP_HOST + '/rob_dlc_jour/';
+    const del = d => {
+      if (okDay(d)) fetch(base + d + '/' + encodeURIComponent(safe(id)) + '.json', {
+        method: 'DELETE'
+      }).catch(() => {});
+    };
+    if (prev && prev !== nav) del(prev);
+    if (!x || x.remove || !okDay(nav) || !okDay(dlc) || dlc > nav || !(Number(x.q) > 0)) {
+      del(nav || prev);
+      return;
+    }
+    const body = JSON.stringify({
+      p: String(x.p || '').slice(0, 160),
+      s: String(x.s || '').slice(0, 120),
+      q: Math.round(Number(x.q) * 100) / 100,
+      dlc,
+      nav,
+      by: String(x.by || '').slice(0, 60),
+      at: Date.now(),
+      src: String(x.src || 'dlc').slice(0, 20)
+    });
+    fetch(base + nav + '/' + encodeURIComponent(safe(id)) + '.json', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body
+    }).catch(() => {});
+  } catch (_) {}
+}
 function kbCallable(name) {
   if (!window.__fns) throw new Error('Serveur non initialisé');
   return window.__firebase.httpsCallable(window.__fns, name);
@@ -66428,6 +66474,7 @@ function KbDlcRulesPage({
         checkDow: clean.checkDow,
         anticipe: clean.anticipe,
         robTot: clean.robTot,
+        navJour: clean.navJour,
         pdpRet: clean.pdpRet,
         updatedBy: session.name || '',
         updatedAt: new Date().toISOString()
@@ -66562,7 +66609,11 @@ function KbDlcRulesPage({
     style: {
       color: 'var(--ink-mute)'
     }
-  }, "(ex. vendredi : on retire ce qui serait perdu mardi)")), rules.anticipe && React.createElement("div", null, "\u267B\uFE0F Perdu au prochain contr\xF4le \u2192 part \xE0 ROB ", React.createElement("b", null, "tout de suite"), " (navette du jour) : ", React.createElement("b", null, rules.robTot ? 'OUI' : 'non')), rules.updatedBy && React.createElement("div", {
+  }, "(ex. vendredi : on retire ce qui serait perdu mardi)")), rules.anticipe && React.createElement("div", null, "\u267B\uFE0F Perdu au prochain contr\xF4le \u2192 part \xE0 ROB ", React.createElement("b", null, "tout de suite"), " (navette du jour) : ", React.createElement("b", null, rules.robTot ? 'OUI' : 'non')), React.createElement("div", null, "\uD83D\uDCC5 Navette le ", React.createElement("b", null, "jour m\xEAme"), " de la DLC \u2192 envoi ROB quand m\xEAme : ", React.createElement("b", null, rules.navJour ? 'OUI' : 'non'), " ", rules.navJour && React.createElement("span", {
+    style: {
+      color: 'var(--ink-mute)'
+    }
+  }, "(ex. mardi : DLC mercredi \u2192 navette mercredi ; en rouge sur le BL : sticker \u221250 %, photo WhatsApp \xE0 Henry)")), rules.updatedBy && React.createElement("div", {
     style: {
       fontSize: 13,
       color: 'var(--ink-mute)'
@@ -66781,7 +66832,22 @@ function KbDlcRulesPage({
       width: 26,
       height: 26
     }
-  }), "\u267B\uFE0F Ne pas attendre : si c'est perdu au prochain contr\xF4le, envoyer \xE0 ROB avec la navette d'avant (ex. vendredi : DLC jusqu'au mercredi + 2 \u2192 navette du vendredi)"), React.createElement("button", {
+  }), "\u267B\uFE0F Ne pas attendre : si c'est perdu au prochain contr\xF4le, envoyer \xE0 ROB avec la navette d'avant (ex. vendredi : DLC jusqu'au mercredi + 2 \u2192 navette du vendredi)"), React.createElement("label", {
+    style: {
+      ...big,
+      display: 'flex',
+      gap: 10,
+      alignItems: 'center'
+    }
+  }, React.createElement("input", {
+    type: "checkbox",
+    checked: f.navJour !== false,
+    onChange: e => set('navJour', e.target.checked),
+    style: {
+      width: 26,
+      height: 26
+    }
+  }), "\uD83D\uDCC5 Navette le jour m\xEAme de la DLC : envoyer quand m\xEAme \xE0 ROB (ex. aujourd'hui mardi, DLC mercredi \u2192 navette de mercredi). Le BL du magasin l'indique en rouge : sticker \u221250 %, photo, WhatsApp \xE0 Henry."), React.createElement("button", {
     className: "btn-primary",
     disabled: busy,
     onClick: save,
@@ -69883,6 +69949,17 @@ function PdpReturnsPage({
     }
   };
   const writeLoss = async (id, produit, producteur, qty, destination, dlc, nav, remark) => {
+    kbRobDlcJourSync(`lossret_${id}`, destination === 'pribon' && nav ? {
+      p: kbProdName(produit),
+      s: producteur,
+      q: qty,
+      dlc,
+      nav: nav.date,
+      by: session.name,
+      src: 'retour'
+    } : {
+      remove: true
+    });
     if (destination === 'rayon') {
       try {
         await storage.deleteDoc('losses', `lossret_${id}`);
@@ -96047,6 +96124,18 @@ function DlcCorrectionPanel({
             remark: (l && l.remark || '') + ` · corrigé : ×${k} remis en rayon (commandes ${formatDateShort(board.nextDistrib)})`
           });
         } else await storage.deleteDoc('losses', i.lossId).catch(() => {});
+        if (i.status === 'rob') kbRobDlcJourSync(i.lossId, reste > 0 ? {
+          p: kbProdName(i.produit),
+          s: i.producteur,
+          q: reste,
+          dlc: i.dlc,
+          nav: i.navetteDate,
+          by: session.name,
+          src: 'dlc'
+        } : {
+          remove: true,
+          nav: i.navetteDate || ''
+        });
       }
       await storage.setDoc('dlc_watch', i.id, {
         qtyRetired: reste,
@@ -97897,12 +97986,25 @@ function DlcWatchPage({
         resolvedAt: new Date().toISOString(),
         resolvedBy: session.name
       });
+      kbRobDlcJourSync(lossId, toRob ? {
+        p: kbProdName(i.produit),
+        s: i.producteur,
+        q,
+        dlc: i.dlc,
+        nav: route.navette.date,
+        by: session.name,
+        src: 'dlc'
+      } : {
+        remove: true,
+        nav: i.navetteDate || ''
+      });
+      const jourMeme = toRob && kbDlcValid(i.dlc) && i.dlc <= route.navette.date;
       setSheet(null);
       setFlash(toRob ? {
-        color: '#6e4a9c',
+        color: jourMeme ? '#c62828' : '#6e4a9c',
         icon: '🚚',
         title: `Zone ROB · ×${q}`,
-        sub: `Navette Robespierre ${route.navette.label} (${kbCmDate(route.navette.date)})`,
+        sub: `Navette Robespierre ${route.navette.label} (${kbCmDate(route.navette.date)})` + (jourMeme ? ' · ⚠️ DLC le jour de la navette : Robespierre le vend à −50 % (signalé en rouge sur le BL)' : ''),
         name: kbProdName(i.produit)
       } : {
         color: '#c62828',
@@ -97944,6 +98046,10 @@ function DlcWatchPage({
     if (!confirm(`Annuler le traitement de « ${kbProdName(i.produit)} » ?`)) return;
     try {
       if (i.lossId) await storage.deleteDoc('losses', i.lossId).catch(() => {});
+      if (i.lossId) kbRobDlcJourSync(i.lossId, {
+        remove: true,
+        nav: i.navetteDate || ''
+      });
       await storage.setDoc('dlc_watch', i.id, {
         status: 'watch',
         qtyRetired: 0,
