@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.08) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.09) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.08';
+const APP_VERSION = 'V12.09';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -45465,6 +45465,8 @@ function PrepaDuJourPage({
   const [doneOpen, setDoneOpen] = React.useState({});
   const [recent, setRecent] = React.useState({});
   const [casPick, setCasPick] = React.useState(null);
+  const [posePick, setPosePick] = React.useState(null);
+  const [casChkOff, setCasChkOff] = React.useState({});
   const [rowsDay, setRowsDay] = React.useState('');
   const [prepErr, setPrepErr] = React.useState('');
   const [casNum, setCasNum] = React.useState('');
@@ -45820,10 +45822,13 @@ function PrepaDuJourPage({
   }, {
     replace: true
   }) : storage.deleteDoc(`day_${day}_prep`, 'lm|' + encId(pk));
-  const wCount = (key, n) => n ? storage.setDoc(`day_${day}_prep`, 'pc|' + encId(key), {
+  const wCount = (key, n, cas) => n ? storage.setDoc(`day_${day}_prep`, 'pc|' + encId(key), {
     n,
     by: user,
-    ...casOfKey(key, 'count')
+    ...casOfKey(key, 'count'),
+    ...(cas ? {
+      cas: String(cas)
+    } : {})
   }, {
     replace: true
   }) : storage.deleteDoc(`day_${day}_prep`, 'pc|' + encId(key)).catch(() => {});
@@ -45916,48 +45921,6 @@ function PrepaDuJourPage({
         delete casFreeing.current[k];
       });
     });
-    if (self) {
-      const seen = new Set();
-      rows.forEach(r => {
-        if (r.site === 'DOM' || !rowInCas(r)) return;
-        const k = CK(r.site, r.client);
-        if (seen.has(k)) return;
-        seen.add(k);
-        const l = (prep.casiers[k] || []).map(String).filter(v => v && v !== '?');
-        if (l.length < 2) return;
-        const lines = rows.filter(x => x.site === r.site && x.client === r.client && rowInCas(x));
-        if (!lines.every(handled)) return;
-        const posed = lines.filter(x => {
-          const t = prep.status[K(x)];
-          return t === 'done' || t === 'partiel' || ((prep.count || {})[K(x)] || 0) > 0;
-        });
-        if (!posed.length || posed.some(x => !(prep.stCas || {})[K(x)])) return;
-        const used = new Set(posed.map(x => prep.stCas[K(x)]));
-        const empty = l.filter(v => !used.has(v));
-        if (!empty.length || empty.length >= l.length) return;
-        const fk = 'e|' + k;
-        if (casFreeing.current[fk]) return;
-        casFreeing.current[fk] = 1;
-        casTx(k, cur => {
-          if (!cur) return undefined;
-          const all = (cur.nums || []).map(String),
-            n = all.filter(v => !empty.includes(v));
-          if (!n.length || n.length === all.length) return undefined;
-          return {
-            nums: n,
-            act: n.includes(String(cur.act || '')) ? String(cur.act) : n[n.length - 1],
-            freed: [...(cur.freed || []), ...empty],
-            ...(cur.autoPrep ? {
-              autoPrep: true
-            } : {})
-          };
-        }).then(o => {
-          if (o) showToast(`🧊 ${r.client.split(' ')[0]} fini : ${empty.map(kbCasName).join(', ')} vide → libéré`);
-        }).catch(() => {}).finally(() => {
-          delete casFreeing.current[fk];
-        });
-      });
-    }
     const sig = Object.entries(miss).map(([s, set]) => s + ':' + [...set].sort().join(',')).sort().join('|');
     if (!sig || sig === casAutoSig.current) return;
     casAutoSig.current = sig;
@@ -46149,12 +46112,37 @@ function PrepaDuJourPage({
       closedBy: prep.closedBy || ''
     });
   }, [refProg, prep.closed]);
-  const toggleDone = r => {
+  const casList = (s, c) => getCasiers(s, c).map(String).filter(v => v && v !== '?');
+  const needPosePick = r => rowInCas(r) && casList(r.site, r.client).length > 1;
+  const casSetAct = (site, client, v) => {
+    if (activeCas(site, client) === String(v)) return;
+    casTx(CK(site, client), x => {
+      const l = casBase(site, client, x);
+      if (!l.includes(String(v)) || String(x && x.act || '') === String(v)) return undefined;
+      return {
+        ...(x || {}),
+        nums: l,
+        act: String(v)
+      };
+    }).catch(() => {});
+  };
+  const toggleDone = (r, cas) => {
     const k = K(r),
       cur = st(r),
       by = (prep.statusBy || {})[k];
+    if (cur !== 'done' && !cas && needPosePick(r)) {
+      setPosePick({
+        r,
+        at: Date.now()
+      });
+      return;
+    }
+    if (cas) casSetAct(r.site, r.client, cas);
+    const ex = cas ? {
+      cas: String(cas)
+    } : undefined;
     if (cur === 'done') {
-      if (!window.confirm(`Annuler le dépôt ?\n${r.product} — casier ${clientCasier(r.site, r.client)}${by && by !== user ? `\n(déposé par ${by})` : ''}`)) return;
+      if (!window.confirm(`Annuler le dépôt ?\n${r.product} — casier ${(prep.stCas || {})[k] || clientCasier(r.site, r.client)}${by && by !== user ? `\n(déposé par ${by})` : ''}`)) return;
       wStatus(k, null);
       wCount(k, null);
       return;
@@ -46162,13 +46150,75 @@ function PrepaDuJourPage({
     const q = Math.max(1, r.qty || 1);
     const n = (cur === 'rupture' ? 0 : (prep.count || {})[k] || 0) + 1;
     if (n >= q) {
-      wStatus(k, 'done');
+      wStatus(k, 'done', ex);
       wCount(k, null);
       markRecent(k);
     } else {
       if (cur === 'rupture' || cur === 'partiel') wStatus(k, null);
-      wCount(k, n);
+      wCount(k, n, cas);
     }
+  };
+  const casToCheck = (() => {
+    if (!kbCasSelf(day) || prep.closed) return [];
+    const out = [],
+      seen = new Set();
+    rows.forEach(r => {
+      if (r.site === 'DOM' || !rowInCas(r)) return;
+      const ck = CK(r.site, r.client);
+      if (seen.has(ck)) return;
+      seen.add(ck);
+      const l = casList(r.site, r.client);
+      if (l.length < 2) return;
+      const lines = rows.filter(x => x.site === r.site && x.client === r.client && rowInCas(x));
+      if (!lines.every(handled)) return;
+      const posedL = lines.filter(x => {
+        const t = prep.status[K(x)];
+        return t === 'done' || t === 'partiel' || ((prep.count || {})[K(x)] || 0) > 0;
+      });
+      if (!posedL.length) return;
+      const used = new Set(posedL.map(x => (prep.stCas || {})[K(x)]).filter(Boolean));
+      l.filter(v => !used.has(v)).forEach(v => {
+        if (!casChkOff[ck + '|' + v]) out.push({
+          site: r.site,
+          client: r.client,
+          v
+        });
+      });
+    });
+    return out;
+  })();
+  const casFreeChecked = (site, client, v) => {
+    if (!window.confirm(`Regarde dans le ${kbCasName(v)} de ${client} (${site}).\n\nIl est VIDE ?\n\nOK = vide → n° libéré`)) return;
+    casTx(CK(site, client), x => {
+      const l = casBase(site, client, x);
+      if (!l.includes(String(v)) || l.length <= 1) return undefined;
+      const nl = l.filter(y => y !== String(v));
+      return {
+        ...casKeep(x),
+        nums: nl,
+        act: x && x.act && nl.includes(String(x.act)) ? String(x.act) : nl[nl.length - 1],
+        freed: [...(x && x.freed || []), String(v)],
+        ...(x && x.autoPrep ? {
+          autoPrep: true
+        } : {})
+      };
+    }).then(o => {
+      if (o) showToast(`🧊 ${kbCasName(v)} vide → libéré (${client.split(' ')[0]})`);
+    }).catch(casFail);
+  };
+  const casNotEmpty = (site, client, v) => {
+    setCasChkOff(m => ({
+      ...m,
+      [CK(site, client) + '|' + v]: 1
+    }));
+    showToast(`📦 ${kbCasName(v)} gardé pour ${client.split(' ')[0]} — touche « Dans quel casier ? » aux prochaines poses`);
+  };
+  const posePickGo = v => {
+    if (!posePick || Date.now() - posePick.at < 350) return;
+    const r = posePick.r;
+    setPosePick(null);
+    armGuard(400);
+    toggleDone(r, v);
   };
   const markRecent = k => {
     setRecent(m => ({
@@ -47347,12 +47397,7 @@ function PrepaDuJourPage({
       showToast(`⛔ ${kbCasName(n)} contient ${u} produit${u > 1 ? 's' : ''} de ${client.split(' ')[0]} : impossible de le retirer`);
       return;
     }
-    const lines = rows.filter(r => r.site === site && r.client === client && rowInCas(r));
-    const unknown = lines.some(r => {
-      const t = prep.status[K(r)];
-      return (t === 'done' || t === 'partiel' || ((prep.count || {})[K(r)] || 0) > 0) && !(prep.stCas || {})[K(r)];
-    });
-    if (unknown && !window.confirm(`${kbCasName(n)} de ${client} : vérifie qu'il est bien VIDE.\nDes produits ont été posés sans casier enregistré.\n\nRetirer ${kbCasName(n)} ?`)) return;
+    if (!window.confirm(`Regarde dans le ${kbCasName(n)} de ${client}.\n\nIl est VIDE ?\n\nOK = vide, on le retire · Annuler = il y a des produits (on le garde)`)) return;
     casTx(CK(site, client), x => {
       const l = casBase(site, client, x);
       if (!l.includes(n) || l.length <= 1) return undefined;
@@ -49665,7 +49710,104 @@ function PrepaDuJourPage({
     closed: !!prep.closed,
     day,
     user
-  }), casPick && (() => {
+  }), casToCheck.length > 0 && React.createElement("div", {
+    style: {
+      background: '#fff7ed',
+      border: '3px solid #ea580c',
+      borderRadius: 14,
+      padding: 12,
+      margin: '8px 0'
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 20,
+      fontWeight: 800,
+      color: '#9a3412',
+      marginBottom: 8
+    }
+  }, "🧊 Casier", casToCheck.length > 1 ? 's' : '', " à vérifier"), casToCheck.map(x => React.createElement("div", {
+    key: x.site + x.client + x.v,
+    style: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      alignItems: 'center',
+      gap: 8,
+      padding: '6px 0',
+      borderTop: '1px solid #fed7aa'
+    }
+  }, React.createElement("span", {
+    style: {
+      fontSize: 18,
+      flex: '1 1 200px'
+    }
+  }, React.createElement("b", null, x.site, " · ", kbCasName(x.v)), " — ", x.client, React.createElement("br", null), React.createElement("small", {
+    style: {
+      color: '#7c2d12'
+    }
+  }, "Client fini, aucun produit noté dans ce casier. Regarde dedans.")), React.createElement("button", {
+    className: "pdj-go",
+    style: {
+      background: '#1b5e20',
+      minHeight: 52
+    },
+    onClick: () => casFreeChecked(x.site, x.client, x.v)
+  }, "Vide → libérer"), React.createElement("button", {
+    className: "pdj-go",
+    style: {
+      background: '#b45309',
+      minHeight: 52
+    },
+    onClick: () => casNotEmpty(x.site, x.client, x.v)
+  }, "Pas vide → garder")))), posePick && (() => {
+    const r = posePick.r,
+      l = casList(r.site, r.client),
+      a = activeCas(r.site, r.client),
+      u = casUsed(r.site, r.client);
+    return React.createElement(KbSheet, {
+      title: `📦 Dans quel casier ? · ${r.client.split(' ')[0]} · ${r.site}`,
+      onClose: () => setPosePick(null)
+    }, React.createElement("div", {
+      className: "pdj-cpick"
+    }, React.createElement("div", {
+      className: "pdj-cpcur",
+      style: {
+        fontSize: 20
+      }
+    }, React.createElement("b", null, r.product), (r.qty || 1) > 1 ? ` ×${r.qty}` : '', React.createElement("br", null), "Touche le casier où tu le poses :"), React.createElement("div", {
+      style: {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))',
+        gap: 10,
+        margin: '8px 0 12px'
+      }
+    }, l.map(v => React.createElement("button", {
+      key: v,
+      className: "pdj-cpbtn",
+      style: {
+        margin: 0,
+        minHeight: 96,
+        fontSize: 30,
+        background: v === a ? '#1b5e20' : '#fff',
+        color: v === a ? '#fff' : '#0b2545',
+        border: '3px solid ' + (v === a ? '#1b5e20' : '#0b2545')
+      },
+      onClick: () => posePickGo(v)
+    }, kbCasName(v), React.createElement("small", {
+      style: {
+        fontSize: 14,
+        color: v === a ? '#e8f5e9' : '#555'
+      }
+    }, u[v] || 0 ? `${u[v]} produit${u[v] > 1 ? 's' : ''} dedans` : 'vide')))), React.createElement("button", {
+      className: "pdj-cpbtn",
+      style: {
+        background: '#7a3a12'
+      },
+      onClick: () => {
+        setPosePick(null);
+        addCasierFor(r.site, r.client);
+      }
+    }, "📦 Tous pleins → nouveau casier")));
+  })(), casPick && (() => {
     const {
       site,
       client
