@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.07) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.08) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.07';
+const APP_VERSION = 'V12.08';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -8562,6 +8562,14 @@ function ProductPicker({
   }, "OK")))));
 }
 const _kbDayOrdCache = {};
+async function kbDayOrdersCas(day) {
+  const [ords, prepArr] = await Promise.all([kbDayOrders(day), storage.getAll(`day_${day}_prep`).catch(() => [])]);
+  try {
+    return kbApplyPrepCasiers(ords, (parsePrepDocs(prepArr || []) || {}).casiers || {}, day);
+  } catch (_) {
+    return ords;
+  }
+}
 function kbDayOrders(day) {
   const c = _kbDayOrdCache[day];
   if (c && Date.now() - c.t < 120000) return c.p;
@@ -8749,8 +8757,39 @@ function AnomalyForm({
   const [coPick, setCoPick] = React.useState({});
   const coAll = useKbClientOrders(currentSite, clientEmail, clientName, sav ? 35 : 21);
   const anDay = sav ? editing?.day || todayKey() : activeDay();
+  const canPickDay = !sav && !editing;
+  const [pickDay, setPickDay] = React.useState(activeDay());
+  const [pastDays, setPastDays] = React.useState(null);
+  const [dayOrders, setDayOrders] = React.useState(null);
+  const isPastDay = canPickDay && pickDay !== activeDay();
   React.useEffect(() => {
-    setCoDay('');
+    if (!isPastDay) {
+      setDayOrders(null);
+      return;
+    }
+    let stop = false;
+    setDayOrders(null);
+    kbDayOrdersCas(pickDay).then(list => {
+      if (!stop) setDayOrders(list.filter(o => String(o.site || '').toUpperCase() === String(currentSite || '').toUpperCase()));
+    });
+    return () => {
+      stop = true;
+    };
+  }, [pickDay, isPastDay, currentSite]);
+  const loadPastDays = async () => {
+    setPastDays('loading');
+    const t = activeDay(),
+      days = [];
+    for (let i = 1; i <= 20; i++) days.push(addDays(t, -i));
+    const res = await Promise.all(days.map(d => kbDayOrders(d).then(l => ({
+      d,
+      n: l.filter(o => String(o.site || '').toUpperCase() === String(currentSite || '').toUpperCase()).length
+    }))));
+    setPastDays(res.filter(x => x.n > 0).map(x => x.d).slice(0, 8));
+  };
+  const pickOrders = isPastDay ? dayOrders || [] : orders;
+  React.useEffect(() => {
+    setCoDay(isPastDay && clientName ? pickDay : '');
     setCoPick({});
   }, [clientEmail, clientName]);
   React.useEffect(() => {
@@ -8794,7 +8833,7 @@ function AnomalyForm({
   const dlcBeforePickup = retourDlc && nextDelivForSite && retourDlc < nextDelivForSite;
   const dlcToday = retourDlc && isDlcToday(retourDlc, activeDay());
   const isPerteSeche = needsDlc && retourDlc && (dlcToday || dlcBeforePickup || isQualityIssue);
-  const selectedOrder = orders.find(o => o.orderId === selectedKey);
+  const selectedOrder = pickOrders.find(o => o.orderId === selectedKey) || orders.find(o => o.orderId === selectedKey);
   const [touchR, setTouchR] = React.useState(!!(editing && editing.amountRefund));
   const [touchC, setTouchC] = React.useState(!!(editing && editing.amountCredit));
   const kbAnUnitCents = (produit, producteur) => {
@@ -8942,6 +8981,7 @@ function AnomalyForm({
         remark,
         day: anDay,
         source: sav ? 'sav' : 'distrib',
+        distribDay: L.day || (isPastDay ? pickDay : ''),
         status: 'pending',
         createdBy: session.name,
         createdAt: L.id && editing?.createdAt || new Date().toISOString(),
@@ -8951,6 +8991,7 @@ function AnomalyForm({
       if (!sav && !L.noMail && !(prevF && prevF.mailSentAt)) {
         if (clientEmail) {
           const mr = await kbSendOubliMail({
+            distribDay: L.day || (isPastDay ? pickDay : ''),
             email: clientEmail,
             clientName: data.clientName,
             site: currentSite,
@@ -9176,10 +9217,80 @@ function AnomalyForm({
   }, React.createElement("h2", null, editing ? 'Modifier anomalie' : sav ? `📧 Qualité SAV · ${currentSite}` : 'Nouvelle anomalie'), React.createElement("button", {
     className: "modal-close",
     onClick: onClose
-  }, "\xD7")), React.createElement("div", {
+  }, "\xD7")), canPickDay && React.createElement("div", {
+    className: "field",
+    style: {
+      border: '2px solid ' + (isPastDay ? 'var(--warn)' : 'var(--border)'),
+      borderRadius: 12,
+      padding: 10
+    }
+  }, React.createElement("label", {
+    style: {
+      fontWeight: 700,
+      fontSize: 16
+    }
+  }, "\uD83D\uDCC5 Distribution concern\xE9e"), React.createElement("div", {
+    style: {
+      display: 'flex',
+      gap: 8,
+      flexWrap: 'wrap'
+    }
+  }, [activeDay(), ...(Array.isArray(pastDays) ? pastDays : [])].map(d => React.createElement("button", {
+    key: d,
+    type: "button",
+    onClick: () => {
+      if (d === pickDay) return;
+      setPickDay(d);
+      setSelectedKey('');
+      setClientName('');
+      setClientEmail('');
+    },
+    style: {
+      minHeight: 52,
+      padding: '6px 14px',
+      fontSize: 16,
+      fontWeight: 700,
+      borderRadius: 12,
+      cursor: 'pointer',
+      border: '3px solid ' + (pickDay === d ? 'var(--accent-dark)' : 'var(--border)'),
+      background: pickDay === d ? 'var(--accent-soft)' : '#fff',
+      color: 'var(--ink)'
+    }
+  }, pickDay === d ? '✓ ' : '', d === activeDay() ? "Aujourd'hui" : dayLabelShort(d))), pastDays === null && React.createElement("button", {
+    type: "button",
+    className: "btn-secondary",
+    style: {
+      minHeight: 52,
+      fontSize: 16
+    },
+    onClick: loadPastDays
+  }, "\uD83D\uDCC5 Un jour d'avant"), pastDays === 'loading' && React.createElement("span", {
+    style: {
+      alignSelf: 'center',
+      fontSize: 14
+    }
+  }, "\u23F3 Recherche des distributions\u2026"), Array.isArray(pastDays) && !pastDays.length && React.createElement("span", {
+    style: {
+      alignSelf: 'center',
+      fontSize: 14,
+      color: 'var(--ink-soft)'
+    }
+  }, "Aucune autre distribution \xE0 ", currentSite, " ces 20 derniers jours.")), isPastDay && React.createElement("p", {
+    style: {
+      fontSize: 13,
+      color: 'var(--ink-soft)',
+      margin: '6px 0 0'
+    }
+  }, "Clients de la distribution du ", dayLabelShort(pickDay), " : cherche par nom ou par n\xB0 de casier.")), React.createElement("div", {
     className: "field"
-  }, React.createElement("label", null, "Client", isOrphan ? ' (facultatif)' : ''), React.createElement(ConsigneClientPicker, {
-    orders: orders,
+  }, React.createElement("label", null, "Client", isOrphan ? ' (facultatif)' : ''), isPastDay && !dayOrders ? React.createElement("p", {
+    style: {
+      fontSize: 14
+    }
+  }, "\u23F3 Chargement des clients du ", dayLabelShort(pickDay), "\u2026") : React.createElement(ConsigneClientPicker, {
+    withCasier: !sav,
+    dayLabel: isPastDay ? dayLabelShort(pickDay) : '',
+    orders: pickOrders,
     consumersByEmail: consumersByEmail,
     selectedKey: selectedKey,
     selectedName: clientName,
@@ -9774,24 +9885,41 @@ function ConsigneClientPicker({
   selectedKey,
   selectedName,
   onPick,
-  onClear
+  onClear,
+  withCasier,
+  dayLabel
 }) {
   const [search, setSearch] = React.useState('');
   const results = React.useMemo(() => {
     const s = normalizeText(search);
-    if (!s) {
-      return orders.slice(0, 20).map(o => ({
+    if (withCasier && /^\d{1,4}$/.test(search.trim())) {
+      const n = String(parseInt(search.trim(), 10));
+      return orders.filter(o => kbCasiersOf(o).some(c => {
+        const cs = String(c).trim();
+        return cs === search.trim() || /^\d+$/.test(cs) && String(parseInt(cs, 10)) === n;
+      })).map(o => ({
         key: o.orderId,
         name: displayName(o),
         email: o.email || '',
-        hasOrderToday: true
+        hasOrderToday: true,
+        casiers: kbCasiersShown(o)
+      }));
+    }
+    if (!s) {
+      return orders.slice(0, withCasier ? 300 : 20).map(o => ({
+        key: o.orderId,
+        name: displayName(o),
+        email: o.email || '',
+        hasOrderToday: true,
+        casiers: withCasier ? kbCasiersShown(o) : []
       }));
     }
     const fromOrders = orders.filter(o => normalizeText(displayName(o)).includes(s)).map(o => ({
       key: o.orderId,
       name: displayName(o),
       email: o.email || '',
-      hasOrderToday: true
+      hasOrderToday: true,
+      casiers: withCasier ? kbCasiersShown(o) : []
     }));
     const orderEmails = new Set(orders.map(o => o.email));
     const fromConsumers = [];
@@ -9811,7 +9939,7 @@ function ConsigneClientPicker({
       }
     }
     return [...fromOrders, ...fromConsumers].slice(0, 50);
-  }, [orders, consumersByEmail, search]);
+  }, [orders, consumersByEmail, search, withCasier]);
   if (selectedKey && selectedName) {
     return React.createElement("div", {
       className: "alert-success",
@@ -9835,14 +9963,14 @@ function ConsigneClientPicker({
     type: "text",
     value: search,
     onChange: e => setSearch(e.target.value),
-    placeholder: "Chercher un client (commande du jour ou autre)\u2026"
+    placeholder: withCasier ? 'Nom du client ou n° de casier…' : 'Chercher un client (commande du jour ou autre)…'
   })), React.createElement("div", {
     style: {
       fontSize: 11,
       color: 'var(--ink-soft)',
       padding: '4px 6px'
     }
-  }, !search ? "Commandes du jour. Tape un nom pour chercher dans tous les clients." : `${results.length} résultat${results.length > 1 ? 's' : ''}`), React.createElement("div", {
+  }, !search ? dayLabel ? `Clients de la distribution du ${dayLabel}.` : "Commandes du jour. Tape un nom pour chercher dans tous les clients." : `${results.length} résultat${results.length > 1 ? 's' : ''}`), React.createElement("div", {
     className: "product-list"
   }, results.length === 0 ? React.createElement("div", {
     style: {
@@ -9855,7 +9983,14 @@ function ConsigneClientPicker({
     key: r.key,
     className: "product-item",
     onClick: () => onPick(r)
-  }, React.createElement("span", null, r.name), !r.hasOrderToday && React.createElement("span", {
+  }, React.createElement("span", null, r.name), r.casiers && r.casiers.length > 0 && React.createElement("span", {
+    className: "badge",
+    style: {
+      marginLeft: 8,
+      fontSize: 13,
+      fontWeight: 700
+    }
+  }, "casier ", r.casiers.join(', ')), !r.hasOrderToday && React.createElement("span", {
     className: "badge badge-info",
     style: {
       marginLeft: 8,
@@ -16985,7 +17120,7 @@ async function kbSendOubliMail(f) {
         site: f.site,
         siteName: siteLabel(f.site),
         subject,
-        body: f.whole ? `Bonjour ${f.clientName || ''},\n\nVotre commande n'a pas été récupérée : votre casier${(f.casiers || []).length ? ' n° ' + f.casiers.join(', ') : ''} est resté sur le point ${siteLabel(f.site)}.\n\nMerci de venir la récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, les produits seront retournés à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo` : `Bonjour ${f.clientName || ''},\n\nVous avez oublié un article dans votre casier lors de la distribution sur le point ${siteLabel(f.site)} :\n- ${f.productLabel || 'article'}\n\nMerci de venir le récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, l'article sera retourné à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo`
+        body: f.whole ? `Bonjour ${f.clientName || ''},\n\nVotre commande${f.distribDay && f.distribDay !== activeDay() ? ' du ' + dayLabelShort(f.distribDay) : ''} n'a pas été récupérée : votre casier${(f.casiers || []).length ? ' n° ' + f.casiers.join(', ') : ''} est resté sur le point ${siteLabel(f.site)}.\n\nMerci de venir la récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, les produits seront retournés à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo` : `Bonjour ${f.clientName || ''},\n\nVous avez oublié un article dans votre casier lors de la distribution${f.distribDay && f.distribDay !== activeDay() ? ' du ' + dayLabelShort(f.distribDay) : ''} sur le point ${siteLabel(f.site)} :\n- ${f.productLabel || 'article'}\n\nMerci de venir le récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, l'article sera retourné à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo`
       }]
     });
     if (data && data.ok && data.success > 0) {

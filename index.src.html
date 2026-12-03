@@ -825,7 +825,11 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.07';
+    const APP_VERSION = 'V12.08';
+    // V12.08 — (03/12/2026) DISTRIB › QUALITÉ : 📅 « Distribution concernée » (aujourd'hui, ou un jour d'avant parmi les
+    //   distributions du lieu sur 20 jours) → clients de CE jour-là avec leurs casiers ; recherche par nom OU n° de casier
+    //   (casier oublié hier, constaté aujourd'hui). Le jour choisi devient la date de commande (produits, préparateur),
+    //   l'oubli garde distribDay et le mail client précise « distribution du … ». Anomalie rangée au jour du signalement.
     // V12.07 — (03/12/2026) DERNIÈRE MINUTE « ✅ C'est fait : donné au client » : l'ID produit est pris dans la commande du client
     //   (export Mongo, producerproduct_id de la ligne supprimée) et non plus dans la ligne de dernière minute (manquant saisi à la
     //   main / PDF = nom seul → ID vide). Report du soir (KBG_AncienDistrib) : plus de « sans ID produit — à remettre à la main ».
@@ -6340,6 +6344,11 @@
     // ============================================================
     // V11.06 — commandes d'un client sur les N derniers jours de distribution (même lieu) → « date de distribution initiale »
     const _kbDayOrdCache = {};
+    // V12.08 — commandes d'un jour AVEC les casiers attribués ce jour-là (prépa / appli : day_<jour>_prep cs|…)
+    async function kbDayOrdersCas(day) {
+      const [ords, prepArr] = await Promise.all([kbDayOrders(day), storage.getAll(`day_${day}_prep`).catch(() => [])]);
+      try { return kbApplyPrepCasiers(ords, (parsePrepDocs(prepArr || []) || {}).casiers || {}, day); } catch (_) { return ords; }
+    }
     function kbDayOrders(day) {
       const c = _kbDayOrdCache[day];
       if (c && Date.now() - c.t < 120000) return c.p;
@@ -6444,7 +6453,27 @@
       const [coPick, setCoPick] = React.useState({}); // { lineKey: { on, qty, dlc } }
       const coAll = useKbClientOrders(currentSite, clientEmail, clientName, sav ? 35 : 21);
       const anDay = sav ? (editing?.day || todayKey()) : activeDay(); // V11.41 — SAV : rangé au jour du signalement
-      React.useEffect(() => { setCoDay(''); setCoPick({}); }, [clientEmail, clientName]);
+      // V12.08 — Distrib : le problème peut concerner une distribution PASSÉE (ex. casier oublié hier, vu aujourd'hui).
+      //   On choisit le jour de distribution, puis le client par son nom OU son n° de casier (casiers de ce jour-là).
+      const canPickDay = !sav && !editing;
+      const [pickDay, setPickDay] = React.useState(activeDay());
+      const [pastDays, setPastDays] = React.useState(null); // null = pas chargé · [] = aucun · ['AAAA-MM-JJ', …]
+      const [dayOrders, setDayOrders] = React.useState(null); // commandes (avec casiers) du jour choisi s'il n'est pas aujourd'hui
+      const isPastDay = canPickDay && pickDay !== activeDay();
+      React.useEffect(() => {
+        if (!isPastDay) { setDayOrders(null); return; }
+        let stop = false; setDayOrders(null);
+        kbDayOrdersCas(pickDay).then(list => { if (!stop) setDayOrders(list.filter(o => String(o.site || '').toUpperCase() === String(currentSite || '').toUpperCase())); });
+        return () => { stop = true; };
+      }, [pickDay, isPastDay, currentSite]);
+      const loadPastDays = async () => {
+        setPastDays('loading');
+        const t = activeDay(), days = []; for (let i = 1; i <= 20; i++) days.push(addDays(t, -i));
+        const res = await Promise.all(days.map(d => kbDayOrders(d).then(l => ({ d, n: l.filter(o => String(o.site || '').toUpperCase() === String(currentSite || '').toUpperCase()).length }))));
+        setPastDays(res.filter(x => x.n > 0).map(x => x.d).slice(0, 8));
+      };
+      const pickOrders = isPastDay ? (dayOrders || []) : orders;
+      React.useEffect(() => { setCoDay(isPastDay && clientName ? pickDay : ''); setCoPick({}); }, [clientEmail, clientName]);
       React.useEffect(() => { if (!coDay && coAll.list.length) { const days = [...new Set(coAll.list.map(x => x.day))]; if (days.length === 1) setCoDay(days[0]); } }, [coAll.list]);
       const coLines = React.useMemo(() => {
         const out = [];
@@ -6478,7 +6507,7 @@
       const dlcToday = retourDlc && isDlcToday(retourDlc, activeDay());
       // Perte sèche (le produit ne survit pas jusqu'à la récup prépa, ou qualité) → garder pour soi
       const isPerteSeche = needsDlc && retourDlc && (dlcToday || dlcBeforePickup || isQualityIssue);
-      const selectedOrder = orders.find(o => o.orderId === selectedKey);
+      const selectedOrder = pickOrders.find(o => o.orderId === selectedKey) || orders.find(o => o.orderId === selectedKey); // V12.08 — jour choisi
       // V11.79 — montant de l'avoir / du remboursement calculé tout seul : prix payé (TTC) × quantité des produits concernés.
       //   Modifiable à la main ; « ↺ » remet le calcul. Enregistré PRODUIT PAR PRODUIT (avant : le même montant sur chaque produit).
       const [touchR, setTouchR] = React.useState(!!(editing && editing.amountRefund));
@@ -6581,7 +6610,7 @@
               clientEmail: data.clientEmail,
               productKey, productLabel, wholeCasier: !!isWhole,
               remark,
-              day: anDay, source: sav ? 'sav' : 'distrib',
+              day: anDay, source: sav ? 'sav' : 'distrib', distribDay: L.day || (isPastDay ? pickDay : ''), // V12.08
               status: 'pending', // 'pending' | 'picked_up' | 'returned'
               createdBy: session.name,
               createdAt: (L.id && editing?.createdAt) || new Date().toISOString(),
@@ -6591,7 +6620,7 @@
             const prevF = await storage.getDoc('forgotten_items', forgottenId).catch(() => null);
             if (!sav && !L.noMail && !(prevF && prevF.mailSentAt)) {
               if (clientEmail) {
-                const mr = await kbSendOubliMail({ email: clientEmail, clientName: data.clientName, site: currentSite, productLabel: L.mailLabel || productLabel, whole: !!isWhole, casiers: isWhole ? kbCasiersShown(selectedOrder || {}) : [] });
+                const mr = await kbSendOubliMail({ distribDay: L.day || (isPastDay ? pickDay : ''), email: clientEmail, clientName: data.clientName, site: currentSite, productLabel: L.mailLabel || productLabel, whole: !!isWhole, casiers: isWhole ? kbCasiersShown(selectedOrder || {}) : [] });
                 if (mr.ok) { await storage.setDoc('forgotten_items', forgottenId, { mailSentAt: new Date().toISOString(), mailSentBy: session.name }); oubliMsg = ' · ✉️ mail envoyé au client'; }
                 else oubliMsg = ' · ⚠️ mail client non envoyé (' + mr.error + ')';
               } else oubliMsg = " · ⚠️ pas d'email client : mail non envoyé";
@@ -6726,16 +6755,35 @@
               <h2>{editing ? 'Modifier anomalie' : sav ? `📧 Qualité SAV · ${currentSite}` : 'Nouvelle anomalie'}</h2>
               <button className="modal-close" onClick={onClose}>×</button>
             </div>
+            {canPickDay && (
+              <div className="field" style={{ border: '2px solid ' + (isPastDay ? 'var(--warn)' : 'var(--border)'), borderRadius: 12, padding: 10 }}>
+                <label style={{ fontWeight: 700, fontSize: 16 }}>📅 Distribution concernée</label>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {[activeDay(), ...(Array.isArray(pastDays) ? pastDays : [])].map(d => (
+                    <button key={d} type="button" onClick={() => { if (d === pickDay) return; setPickDay(d); setSelectedKey(''); setClientName(''); setClientEmail(''); }}
+                      style={{ minHeight: 52, padding: '6px 14px', fontSize: 16, fontWeight: 700, borderRadius: 12, cursor: 'pointer', border: '3px solid ' + (pickDay === d ? 'var(--accent-dark)' : 'var(--border)'), background: pickDay === d ? 'var(--accent-soft)' : '#fff', color: 'var(--ink)' }}>
+                      {pickDay === d ? '✓ ' : ''}{d === activeDay() ? "Aujourd'hui" : dayLabelShort(d)}</button>
+                  ))}
+                  {pastDays === null && <button type="button" className="btn-secondary" style={{ minHeight: 52, fontSize: 16 }} onClick={loadPastDays}>📅 Un jour d'avant</button>}
+                  {pastDays === 'loading' && <span style={{ alignSelf: 'center', fontSize: 14 }}>⏳ Recherche des distributions…</span>}
+                  {Array.isArray(pastDays) && !pastDays.length && <span style={{ alignSelf: 'center', fontSize: 14, color: 'var(--ink-soft)' }}>Aucune autre distribution à {currentSite} ces 20 derniers jours.</span>}
+                </div>
+                {isPastDay && <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '6px 0 0' }}>Clients de la distribution du {dayLabelShort(pickDay)} : cherche par nom ou par n° de casier.</p>}
+              </div>
+            )}
             <div className="field">
               <label>Client{isOrphan ? ' (facultatif)' : ''}</label>
+              {isPastDay && !dayOrders ? <p style={{ fontSize: 14 }}>⏳ Chargement des clients du {dayLabelShort(pickDay)}…</p> :
               <ConsigneClientPicker
-                orders={orders}
+                withCasier={!sav}
+                dayLabel={isPastDay ? dayLabelShort(pickDay) : ''}
+                orders={pickOrders}
                 consumersByEmail={consumersByEmail}
                 selectedKey={selectedKey}
                 selectedName={clientName}
                 onPick={handlePickClient}
                 onClear={() => { setSelectedKey(''); setClientName(''); setClientEmail(''); }}
-              />
+              />}
               {isOrphan && (
                 <p style={{fontSize:11,color:'var(--ink-mute)',marginTop:4}}>Produit non attribué : tu peux laisser le client vide.</p>
               )}
@@ -7005,18 +7053,25 @@
 
     // Picker spécifique aux consignes : cherche d'abord dans les commandes du jour,
     // sinon dans tous les consumers Kelbongoo
-    function ConsigneClientPicker({ orders, consumersByEmail, selectedKey, selectedName, onPick, onClear }) {
+    function ConsigneClientPicker({ orders, consumersByEmail, selectedKey, selectedName, onPick, onClear, withCasier, dayLabel }) {
       const [search, setSearch] = React.useState('');
 
       const results = React.useMemo(() => {
         const s = normalizeText(search);
+        // V12.08 — Qualité distrib : un nombre = n° de casier (casiers attribués ce jour-là)
+        if (withCasier && /^\d{1,4}$/.test(search.trim())) {
+          const n = String(parseInt(search.trim(), 10));
+          return orders.filter(o => kbCasiersOf(o).some(c => { const cs = String(c).trim(); return cs === search.trim() || (/^\d+$/.test(cs) && String(parseInt(cs, 10)) === n); }))
+            .map(o => ({ key: o.orderId, name: displayName(o), email: o.email || '', hasOrderToday: true, casiers: kbCasiersShown(o) }));
+        }
         if (!s) {
           // Pas de recherche → on liste les commandes du jour (limité)
-          return orders.slice(0, 20).map(o => ({
+          return orders.slice(0, withCasier ? 300 : 20).map(o => ({
             key: o.orderId,
             name: displayName(o),
             email: o.email || '',
             hasOrderToday: true,
+            casiers: withCasier ? kbCasiersShown(o) : [],
           }));
         }
         // Recherche : on commence par les commandes du jour matchant
@@ -7027,6 +7082,7 @@
             name: displayName(o),
             email: o.email || '',
             hasOrderToday: true,
+            casiers: withCasier ? kbCasiersShown(o) : [],
           }));
         // Puis on cherche dans tous les consumers
         const orderEmails = new Set(orders.map(o => o.email));
@@ -7047,7 +7103,7 @@
           }
         }
         return [...fromOrders, ...fromConsumers].slice(0, 50);
-      }, [orders, consumersByEmail, search]);
+      }, [orders, consumersByEmail, search, withCasier]);
 
       if (selectedKey && selectedName) {
         return (
@@ -7061,10 +7117,10 @@
       return (
         <>
           <div className="search-box">
-            <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder="Chercher un client (commande du jour ou autre)…" />
+            <input type="text" value={search} onChange={e => setSearch(e.target.value)} placeholder={withCasier ? 'Nom du client ou n° de casier…' : 'Chercher un client (commande du jour ou autre)…'} />
           </div>
           <div style={{fontSize:11,color:'var(--ink-soft)',padding:'4px 6px'}}>
-            {!search ? "Commandes du jour. Tape un nom pour chercher dans tous les clients." : `${results.length} résultat${results.length>1?'s':''}`}
+            {!search ? (dayLabel ? `Clients de la distribution du ${dayLabel}.` : "Commandes du jour. Tape un nom pour chercher dans tous les clients.") : `${results.length} résultat${results.length>1?'s':''}`}
           </div>
           <div className="product-list">
             {results.length === 0 ? (
@@ -7074,6 +7130,7 @@
             ) : results.map(r => (
               <div key={r.key} className="product-item" onClick={() => onPick(r)}>
                 <span>{r.name}</span>
+                {r.casiers && r.casiers.length > 0 && <span className="badge" style={{marginLeft:8,fontSize:13,fontWeight:700}}>casier {r.casiers.join(', ')}</span>}
                 {!r.hasOrderToday && <span className="badge badge-info" style={{marginLeft:8,fontSize:10}}>pas de commande</span>}
               </div>
             ))}
@@ -10487,8 +10544,8 @@
         const data = await freshdeskPost({ secret: FRESHDESK_SECRET, clients: [{
           email: f.email, name: f.clientName || '', site: f.site, siteName: siteLabel(f.site), subject,
           body: f.whole
-            ? `Bonjour ${f.clientName || ''},\n\nVotre commande n'a pas été récupérée : votre casier${(f.casiers || []).length ? ' n° ' + f.casiers.join(', ') : ''} est resté sur le point ${siteLabel(f.site)}.\n\nMerci de venir la récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, les produits seront retournés à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo`
-            : `Bonjour ${f.clientName || ''},\n\nVous avez oublié un article dans votre casier lors de la distribution sur le point ${siteLabel(f.site)} :\n- ${f.productLabel || 'article'}\n\nMerci de venir le récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, l'article sera retourné à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo`,
+            ? `Bonjour ${f.clientName || ''},\n\nVotre commande${f.distribDay && f.distribDay !== activeDay() ? ' du ' + dayLabelShort(f.distribDay) : ''} n'a pas été récupérée : votre casier${(f.casiers || []).length ? ' n° ' + f.casiers.join(', ') : ''} est resté sur le point ${siteLabel(f.site)}.\n\nMerci de venir la récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, les produits seront retournés à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo`
+            : `Bonjour ${f.clientName || ''},\n\nVous avez oublié un article dans votre casier lors de la distribution${f.distribDay && f.distribDay !== activeDay() ? ' du ' + dayLabelShort(f.distribDay) : ''} sur le point ${siteLabel(f.site)} :\n- ${f.productLabel || 'article'}\n\nMerci de venir le récupérer dans les prochains jours. Sans nouvelles de votre part sous 3 jours, l'article sera retourné à l'entrepôt.\n\nÀ bientôt,\nL'équipe Kelbongoo`,
         }] });
         if (data && data.ok && data.success > 0) {
           try { await storage.setDoc('client_mail_history', `${f.email}_${Date.now()}`, { clientEmail: f.email, clientName: f.clientName || '', type: 'oubli', subject, sentAt: new Date().toISOString(), sentBy: 'oubli-auto', site: f.site }); } catch (e) {}
