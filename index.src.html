@@ -825,7 +825,10 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.11';
+    const APP_VERSION = 'V12.12';
+    // V12.12 — (04/12/2026) 📥 Chargement JSON Mongo après 10h la veille : l'appli contrôle que la vente est compilée (≥ 80 % des commandes avec casiers,
+    //   dernière commande pas trop ancienne) ; si déjà chargé aujourd'hui pour cette distrib (vendredi 7h, rechargement) → « C'est bien le CHARGEMENT FINAL de 10h ? ».
+    //   finalState final / pas_final / partiel enregistré : seul le FINAL débloque « DLC à retirer », MU exacte, Mise en place réelle.
     // V12.11 — (04/12/2026) 🧹 DLC « À retirer » simple pour le dispatcheur : commandes finales = ancien site rechargé après 10h la veille
     //   (la synchro PrestaShop seule ne débloque plus → fini « retirer » puis « remettre en rayon », cas rôti SBV) ; lot entièrement commandé
     //   = n'apparaît pas, clôturé tout seul ; « Laisse ×N en rayon : ils sont commandés » ; compté / stock théorique en petit ; détail complet au Master.
@@ -19975,12 +19978,31 @@
     // V12.11 — commandes FINALES : pendant la cohabitation, s'il y a des commandes de l'ancien site, seul un chargement
     //   de l'ancien site (JSON / CSV) fait APRÈS la clôture des ventes (10h la veille) compte. Avant : la synchro PrestaShop
     //   automatique (dès 10h) suffisait → commandes de 7h (partielles) prises pour finales → « retirer » puis « remettre en rayon ».
+    // V12.12 — contrôle Mongo du chargement final : vente compilée = casiers (bacs) dans le JSON (commandes lues, hors DOM et pain / ND seuls)
+    function kbMongoFinalCheck(raw, newestMs, closeAt) {
+      const hm = (ms) => { const d = new Date(ms); return d.getHours() + 'h' + String(d.getMinutes()).padStart(2, '0'); };
+      const ok = (raw || []).filter(o => o && !o._ps && !o._test && Number(o.status) !== 9 && kbNeedsCasier(o)); // commandes lues (fusionnées exclues) (hors DOM, pain / ND seuls)
+      const withBac = ok.filter(o => [...(o.casiersFrais || []), ...(o.casiersSec || [])].some(x => String(x).trim())).length;
+      const pct = ok.length ? Math.round(withBac / ok.length * 100) : 0;
+      const late = newestMs && newestMs < closeAt - 2 * 3600000;
+      const compiled = ok.length > 0 && pct >= 80 && !late;
+      const txt = `${ok.length} commandes · ${pct} % avec casiers (vente compilée)${newestMs ? ' · dernière commande ' + hm(newestMs) : ''}`;
+      const why = !ok.length ? 'Aucune commande lisible dans le fichier.'
+        : pct < 80 ? `Vente pas encore compilée sur l'ancien site : seulement ${pct} % des commandes ont leurs casiers (${withBac}/${ok.length}).`
+        : late ? `La dernière commande du fichier date de ${hm(newestMs)} : il manque les commandes passées après.` : '';
+      return { compiled, pct, n: ok.length, txt, why };
+    }
     function kbOrdersFinal(distribDay, d) {
       if (!d || !(d.orders || []).length) return false;
       const closeAt = new Date(addDays(distribDay, -1) + 'T10:00:00').getTime();
       const ms = (x) => new Date(x || 0).getTime() || 0;
       const hasAnc = (d.orders || []).some(o => o && !o._ps && !o._test && o.site !== 'TPM');
-      if (hasAnc) return (ms(d.ancAt) || ms(d.uploadedAt)) >= closeAt;
+      if (hasAnc) {
+        // V12.12 — chargement confirmé final (ou refusé) au chargement ; sinon ancienne règle (chargé après 10h)
+        if (d.finalState === 'final') return ms(d.finalAt) >= closeAt;
+        if (d.finalState === 'pas_final' || d.finalState === 'partiel') return false;
+        return (ms(d.ancAt) || ms(d.uploadedAt)) >= closeAt;
+      }
       return Math.max(ms(d.uploadedAt), ms(d.psLoadedAt)) >= closeAt;
     }
     function kbMepWord(site, n) {
@@ -42596,8 +42618,10 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           // V12.04 — (28/11/2026) FICHIER PÉRIMÉ REFUSÉ : heure de la commande la plus récente du
           //   fichier (lue dans l'identifiant de commande) comparée au chargement précédent et à la clôture des ventes (10h la veille).
           const newestMs = kbNewestOrderMs(res.orders);
+          let prevLoad = null; // V12.12
           {
             let prev = null; try { prev = await storage.getDoc(`day_${dayKey}_orders`, 'data'); } catch (_) {}
+            prevLoad = prev;
             const why = kbStaleOrdersWhy(dayKey, newestMs, res.orders.length, prev, Date.now());
             if (why && !window.confirm(`⛔ FICHIER DE COMMANDES PAS À JOUR\n\n${why}\n\nRetélécharge l'export des commandes sur l'admin (après 10h la veille de la distrib), puis recharge-le.\n\nOK = charger QUAND MÊME ce fichier (déconseillé)\nAnnuler = ne rien charger`)) {
               showToast('⛔ Chargement annulé : fichier pas à jour'); setBusy(false); return;
@@ -42607,7 +42631,29 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           const nRenum = psRenumberCasiers(res.orders, psKeep);
           if (nRenum) { const w = [...new Set(psKeep.filter(o => o._renum).map(o => o.site === 'DOM' ? 'carton' : KB_BOUTIQUES_DEFAULT.includes(o.site) ? 'casier' : 'cagette'))].join(' / ');
             showToast(`⚠️ ${nRenum} commande(s) nouveau site renumérotée(s) (${w} déjà pris par l'ancien site) — reprendre les étiquettes`); }
+          // V12.12 — CHARGEMENT FINAL (Henry 04/12) : après 10h la veille, l'appli contrôle Mongo (commandes compilées = casiers
+          //   dans le JSON) ; s'il y a déjà eu un chargement aujourd'hui pour cette distrib (vendredi 7h, rechargement…),
+          //   on fait confirmer « chargement FINAL de 10h ». Seul un chargement final débloque « DLC à retirer » / MU exacte.
+          let finalFields = {};
+          {
+            const closeAtL = new Date(addDays(dayKey, -1) + 'T10:00:00').getTime();
+            if (Date.now() >= closeAtL) {
+              const ctl = kbMongoFinalCheck(res.orders, newestMs, closeAtL);
+              const prevAt = prevLoad && (prevLoad.ancAt || prevLoad.uploadedAt);
+              const reload = !!(prevAt && String(kbLocalDay(prevAt)) === todayKey());
+              if (!ctl.compiled && !window.confirm(`⏳ MONGO PAS ENCORE PRÊT\n\n${ctl.why}\n\nAnnuler = (conseillé) les commandes sont chargées mais « DLC à retirer » attend : recharge le fichier quand l'ancien site a compilé la vente.\nOK = c'est quand même le CHARGEMENT FINAL de 10h (je suis sûr).`)) {
+                finalFields = { finalState: 'pas_final', finalAt: '', finalBy: session.name, finalWhy: ctl.why };
+              } else if (!ctl.compiled) {
+                finalFields = { finalState: 'final', finalAt: new Date().toISOString(), finalBy: session.name, finalWhy: 'forcé : ' + ctl.why };
+              } else if (reload && !window.confirm(`✅ Mongo OK : ${ctl.txt}\n\nC'est bien le CHARGEMENT FINAL de 10h (ventes closes) ?\n\nOK = oui, chargement final → « DLC à retirer » se débloque\nAnnuler = non, ce n'est pas le final (DLC en attente)`)) {
+                finalFields = { finalState: 'pas_final', finalAt: '', finalBy: session.name, finalWhy: 'pas confirmé comme final' };
+              } else {
+                finalFields = { finalState: 'final', finalAt: new Date().toISOString(), finalBy: session.name, finalWhy: ctl.txt };
+              }
+            } else finalFields = { finalState: 'partiel', finalAt: '', finalBy: session.name, finalWhy: 'chargé avant 10h la veille (ventes pas closes)' };
+          }
           await storage.setDoc(`day_${dayKey}_orders`, 'data', {
+            ...finalFields,
             orders: [...res.orders, ...psKeep],
             uploadedBy: session.name,
             uploadedAt: new Date().toISOString(),

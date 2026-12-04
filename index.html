@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.11) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.12) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.11';
+const APP_VERSION = 'V12.12';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -39182,12 +39182,36 @@ function kbStaleOrdersWhy(distribDay, newestMs, count, prev, nowMs) {
   if (nowMs >= closeAt && newestMs < closeAt - 2 * 3600000) return `Les ventes sont closes (10h la veille), mais la dernière commande de ce fichier date de ${hm(newestMs)} : les commandes passées après ne sont pas dedans.`;
   return '';
 }
+function kbMongoFinalCheck(raw, newestMs, closeAt) {
+  const hm = ms => {
+    const d = new Date(ms);
+    return d.getHours() + 'h' + String(d.getMinutes()).padStart(2, '0');
+  };
+  const ok = (raw || []).filter(o => o && !o._ps && !o._test && Number(o.status) !== 9 && kbNeedsCasier(o));
+  const withBac = ok.filter(o => [...(o.casiersFrais || []), ...(o.casiersSec || [])].some(x => String(x).trim())).length;
+  const pct = ok.length ? Math.round(withBac / ok.length * 100) : 0;
+  const late = newestMs && newestMs < closeAt - 2 * 3600000;
+  const compiled = ok.length > 0 && pct >= 80 && !late;
+  const txt = `${ok.length} commandes · ${pct} % avec casiers (vente compilée)${newestMs ? ' · dernière commande ' + hm(newestMs) : ''}`;
+  const why = !ok.length ? 'Aucune commande lisible dans le fichier.' : pct < 80 ? `Vente pas encore compilée sur l'ancien site : seulement ${pct} % des commandes ont leurs casiers (${withBac}/${ok.length}).` : late ? `La dernière commande du fichier date de ${hm(newestMs)} : il manque les commandes passées après.` : '';
+  return {
+    compiled,
+    pct,
+    n: ok.length,
+    txt,
+    why
+  };
+}
 function kbOrdersFinal(distribDay, d) {
   if (!d || !(d.orders || []).length) return false;
   const closeAt = new Date(addDays(distribDay, -1) + 'T10:00:00').getTime();
   const ms = x => new Date(x || 0).getTime() || 0;
   const hasAnc = (d.orders || []).some(o => o && !o._ps && !o._test && o.site !== 'TPM');
-  if (hasAnc) return (ms(d.ancAt) || ms(d.uploadedAt)) >= closeAt;
+  if (hasAnc) {
+    if (d.finalState === 'final') return ms(d.finalAt) >= closeAt;
+    if (d.finalState === 'pas_final' || d.finalState === 'partiel') return false;
+    return (ms(d.ancAt) || ms(d.uploadedAt)) >= closeAt;
+  }
   return Math.max(ms(d.uploadedAt), ms(d.psLoadedAt)) >= closeAt;
 }
 function kbMepWord(site, n) {
@@ -94296,11 +94320,13 @@ function AdminPage({
         psKeep = ex && ex.orders ? ex.orders.filter(o => o._ps) : [];
       } catch (_) {}
       const newestMs = kbNewestOrderMs(res.orders);
+      let prevLoad = null;
       {
         let prev = null;
         try {
           prev = await storage.getDoc(`day_${dayKey}_orders`, 'data');
         } catch (_) {}
+        prevLoad = prev;
         const why = kbStaleOrdersWhy(dayKey, newestMs, res.orders.length, prev, Date.now());
         if (why && !window.confirm(`⛔ FICHIER DE COMMANDES PAS À JOUR\n\n${why}\n\nRetélécharge l'export des commandes sur l'admin (après 10h la veille de la distrib), puis recharge-le.\n\nOK = charger QUAND MÊME ce fichier (déconseillé)\nAnnuler = ne rien charger`)) {
           showToast('⛔ Chargement annulé : fichier pas à jour');
@@ -94313,7 +94339,51 @@ function AdminPage({
         const w = [...new Set(psKeep.filter(o => o._renum).map(o => o.site === 'DOM' ? 'carton' : KB_BOUTIQUES_DEFAULT.includes(o.site) ? 'casier' : 'cagette'))].join(' / ');
         showToast(`⚠️ ${nRenum} commande(s) nouveau site renumérotée(s) (${w} déjà pris par l'ancien site) — reprendre les étiquettes`);
       }
+      let finalFields = {};
+      {
+        const closeAtL = new Date(addDays(dayKey, -1) + 'T10:00:00').getTime();
+        if (Date.now() >= closeAtL) {
+          const ctl = kbMongoFinalCheck(res.orders, newestMs, closeAtL);
+          const prevAt = prevLoad && (prevLoad.ancAt || prevLoad.uploadedAt);
+          const reload = !!(prevAt && String(kbLocalDay(prevAt)) === todayKey());
+          if (!ctl.compiled && !window.confirm(`⏳ MONGO PAS ENCORE PRÊT\n\n${ctl.why}\n\nAnnuler = (conseillé) les commandes sont chargées mais « DLC à retirer » attend : recharge le fichier quand l'ancien site a compilé la vente.\nOK = c'est quand même le CHARGEMENT FINAL de 10h (je suis sûr).`)) {
+            finalFields = {
+              finalState: 'pas_final',
+              finalAt: '',
+              finalBy: session.name,
+              finalWhy: ctl.why
+            };
+          } else if (!ctl.compiled) {
+            finalFields = {
+              finalState: 'final',
+              finalAt: new Date().toISOString(),
+              finalBy: session.name,
+              finalWhy: 'forcé : ' + ctl.why
+            };
+          } else if (reload && !window.confirm(`✅ Mongo OK : ${ctl.txt}\n\nC'est bien le CHARGEMENT FINAL de 10h (ventes closes) ?\n\nOK = oui, chargement final → « DLC à retirer » se débloque\nAnnuler = non, ce n'est pas le final (DLC en attente)`)) {
+            finalFields = {
+              finalState: 'pas_final',
+              finalAt: '',
+              finalBy: session.name,
+              finalWhy: 'pas confirmé comme final'
+            };
+          } else {
+            finalFields = {
+              finalState: 'final',
+              finalAt: new Date().toISOString(),
+              finalBy: session.name,
+              finalWhy: ctl.txt
+            };
+          }
+        } else finalFields = {
+          finalState: 'partiel',
+          finalAt: '',
+          finalBy: session.name,
+          finalWhy: 'chargé avant 10h la veille (ventes pas closes)'
+        };
+      }
       await storage.setDoc(`day_${dayKey}_orders`, 'data', {
+        ...finalFields,
         orders: [...res.orders, ...psKeep],
         uploadedBy: session.name,
         uploadedAt: new Date().toISOString(),
