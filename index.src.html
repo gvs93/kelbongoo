@@ -825,7 +825,12 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.10';
+    const APP_VERSION = 'V12.11';
+    // V12.11 — (04/12/2026) 🧹 DLC « À retirer » simple pour le dispatcheur : commandes finales = ancien site rechargé après 10h la veille
+    //   (la synchro PrestaShop seule ne débloque plus → fini « retirer » puis « remettre en rayon », cas rôti SBV) ; lot entièrement commandé
+    //   = n'apparaît pas, clôturé tout seul ; « Laisse ×N en rayon : ils sont commandés » ; compté / stock théorique en petit ; détail complet au Master.
+    //   Déjà retiré aujourd'hui (même produit + DLC) ne repasse plus à retirer ; ressaisie d'inventaire ne rouvre plus un lot traité (cas truite fumée),
+    //   lignes déjà rouvertes réparées toutes seules. Prépa : « 📅 Prends d'abord la DLC … » sur le produit.
     // V12.09 — (03/12/2026) PRÉPA › CASIERS : un client a plusieurs casiers → à chaque pose, fenêtre « Dans quel casier ? »
     //   (le n° réellement rempli est enregistré, plus le « casier actif » supposé). Plus AUCUN casier libéré tout seul :
     //   client fini avec un casier où rien n'est enregistré → bandeau « 🧊 Casier à vérifier » (Vide → libérer / Pas vide).
@@ -12713,8 +12718,17 @@
           return;
         }
         // Créer une entrée dlc_watch
-        const id = `dlcw_inv_${productId}_${dlcDate}`;
+        let id = `dlcw_inv_${productId}_${dlcDate}`;
         const now = new Date().toISOString();
+        // V12.11 — même produit + même DLC DÉJÀ TRAITÉ (retiré, écoulé…) : ne jamais le remettre « à retirer ».
+        //   Traité aujourd'hui → rien à faire. Traité un autre jour et revu en rayon → nouvelle ligne (l'ancienne garde son historique).
+        try {
+          const ex = await storage.getDoc('dlc_watch', id);
+          if (ex && ex.status && ex.status !== 'watch') {
+            if (ex.retirerDay === todayKey()) { showToast(`✅ DLC notée · ${p?.name || 'ce produit'} (DLC ${dlcDate.slice(8,10)}/${dlcDate.slice(5,7)}) déjà traité aujourd'hui${ex.resolvedBy ? ' par ' + ex.resolvedBy : ''}`); return; }
+            id = `dlcw_inv_${productId}_${dlcDate}_${invDate}`;
+          }
+        } catch (e) {}
         try {
           await storage.setDoc('dlc_watch', id, {
             produit: p?.name || '', producteur: p?.producer || '', productId: String(productId || ''),
@@ -19958,11 +19972,16 @@
         return `Les ventes sont closes (10h la veille), mais la dernière commande de ce fichier date de ${hm(newestMs)} : les commandes passées après ne sont pas dedans.`;
       return '';
     }
+    // V12.11 — commandes FINALES : pendant la cohabitation, s'il y a des commandes de l'ancien site, seul un chargement
+    //   de l'ancien site (JSON / CSV) fait APRÈS la clôture des ventes (10h la veille) compte. Avant : la synchro PrestaShop
+    //   automatique (dès 10h) suffisait → commandes de 7h (partielles) prises pour finales → « retirer » puis « remettre en rayon ».
     function kbOrdersFinal(distribDay, d) {
       if (!d || !(d.orders || []).length) return false;
       const closeAt = new Date(addDays(distribDay, -1) + 'T10:00:00').getTime();
-      const atMs = Math.max(new Date(d.uploadedAt || 0).getTime() || 0, new Date(d.psLoadedAt || 0).getTime() || 0);
-      return atMs >= closeAt;
+      const ms = (x) => new Date(x || 0).getTime() || 0;
+      const hasAnc = (d.orders || []).some(o => o && !o._ps && !o._test && o.site !== 'TPM');
+      if (hasAnc) return (ms(d.ancAt) || ms(d.uploadedAt)) >= closeAt;
+      return Math.max(ms(d.uploadedAt), ms(d.psLoadedAt)) >= closeAt;
     }
     function kbMepWord(site, n) {
       const s = String(site || '').toUpperCase();
@@ -25709,7 +25728,13 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         className: "pdj-wrange"
       }, "⚖️ Fourchette : ", React.createElement("b", null, weightOf(ps.po[0]))), othersOn(openProd).length > 0 && React.createElement("div", {
         className: "pdj-pres"
-      }, "👥 Aussi sur ce produit : ", othersOn(openProd).join(', '))), React.createElement("div", {
+      }, "👥 Aussi sur ce produit : ", othersOn(openProd).join(', ')), (() => {
+        // V12.11 — DLC courte suivie pour ce produit → la mettre en casier en premier (vendredi 7h-10h surtout)
+        const fd = kbDlcFirstFor(dlcBoard, ps.po[0].id, openProd, ps.po[0].producer);
+        return fd ? React.createElement("div", {
+          style: { marginTop: 6, background: '#fff3e0', border: '2px solid #ef6c00', borderRadius: 10, padding: '6px 10px', fontSize: 18, fontWeight: 800, color: '#bf360c' }
+        }, "📅 Prends d'abord la DLC ", kbDlcFmt(fd, dlcBoard.today)) : null;
+      })()), React.createElement("div", {
         className: "pdj-dcount" + (ps.fin ? " ok" : "")
       }, ps.dn, React.createElement("span", null, "/", ps.tot))), ps.po.some(r => (r.qty || 1) > 1) && React.createElement("div", {
         className: "pdj-multihint"
@@ -42586,6 +42611,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             orders: [...res.orders, ...psKeep],
             uploadedBy: session.name,
             uploadedAt: new Date().toISOString(),
+            ancAt: new Date().toISOString(), // V12.11 — heure du chargement ancien site (commandes finales si ≥ 10h la veille)
             count: res.orders.length,
             source: 'v4-json',
             targetDate: dayKey,
@@ -42704,7 +42730,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           if (!existing || !existing.orders) { showToast('Aucune commande pour cette date'); return; }
           const base = existing.orders.filter(o => !o._ps);
           const n = existing.orders.length - base.length;
-          await storage.setDoc(`day_${psDate}_orders`, 'data', { orders: base, count: base.length, source: String(existing.source || '').replace(/\+?prestashop(-test)?/g, '') || 'v4-json', psTest: false, psCount: 0, uploadedBy: session.name, uploadedAt: new Date().toISOString() });
+          await storage.setDoc(`day_${psDate}_orders`, 'data', { orders: base, count: base.length, source: String(existing.source || '').replace(/\+?prestashop(-test)?/g, '') || 'v4-json', psTest: false, psCount: 0, uploadedBy: session.name, uploadedAt: existing.uploadedAt || new Date().toISOString() }); // V12.11 — retirer PrestaShop ne « rafraîchit » pas le chargement
           setPsResult(null);
           showToast(`✓ ${n} commande(s) PrestaShop retirée(s)`);
         } catch (e) { showToast('Erreur : ' + e.message); }
@@ -42723,7 +42749,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           const base = (existing && existing.orders) ? existing.orders.filter(o => o.site !== 'TPM') : [];
           const merged = [...base, ...camOrders];
           const src = existing && existing.source ? (String(existing.source).includes('progmag') ? existing.source : existing.source + '+progmag') : 'progmag';
-          await storage.setDoc(`day_${progmagDate}_orders`, 'data', { orders: merged, uploadedBy: session.name, uploadedAt: new Date().toISOString(), count: merged.length, source: src, targetDate: progmagDate });
+          await storage.setDoc(`day_${progmagDate}_orders`, 'data', { orders: merged, uploadedBy: session.name, uploadedAt: (existing && existing.uploadedAt) || new Date().toISOString(), count: merged.length, source: src, targetDate: progmagDate }); // V12.11
           const ok = window.confirm(`✓ Commandes Progmag chargées pour la distribution du ${progmagDate}.\n\n${camOrders.length} commande(s) · ${lines.length} ligne(s) produit, fusionnées avec les commandes existantes.\n\nAfficher cette date maintenant ?`);
           if (ok) setActiveDay(progmagDate);
           showToast(`✓ Progmag : ${camOrders.length} commande(s) / ${lines.length} lignes (${progmagDate})`);
@@ -42805,6 +42831,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           await storage.setDoc(`day_${targetDate}_orders`, 'data', {
             orders, uploadedBy: session.name,
             uploadedAt: new Date().toISOString(),
+            ancAt: new Date().toISOString(), // V12.11
             count: orders.length,
             statusCount,
             targetDate,
@@ -43646,7 +43673,20 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const resteTh = sold != null && atDlc ? Math.max(0, atDlc - sold) : null;
       return { n, atDlc, cmd, from: base.from, stockTh, sold, resteTh };
     }
-    function DlcRotationLine({ info, today }) {
+    // V12.11 — dispatcheur : une seule consigne claire, le reste en petit (stock compté / théorique, le stock peut être faux).
+    //   full (Master) = tout le détail comme avant (vendus depuis, rotation).
+    function DlcRotationLine({ info, today, full }) {
+      if (!full) {
+        const small = [];
+        if (info.atDlc) small.push(`compté ×${info.atDlc} (${info.from === today ? 'aujourd’hui' : 'inventaire ' + formatDateShort(info.from)})`);
+        if (info.stockTh != null) small.push(`stock théorique ×${info.stockTh}`);
+        return (
+          <div style={{ marginTop: 4, lineHeight: 1.3 }}>
+            {info.cmd > 0 && <div style={{ fontSize: 16, color: '#1565c0', fontWeight: 800 }}>🛒 Laisse ×{info.cmd} en rayon : ils sont commandés</div>}
+            {small.length > 0 && <div style={{ fontSize: 12, color: 'var(--ink-mute)' }}>{small.join(' · ')}</div>}
+          </div>
+        );
+      }
       const bits = [];
       if (info.atDlc) bits.push(`×${info.atDlc} à cette DLC (${info.from === today ? 'vu aujourd’hui' : 'inventaire ' + formatDateShort(info.from)})`);
       if (info.stockTh != null) bits.push(`stock théorique ×${info.stockTh}`);
@@ -43678,9 +43718,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           }); });
           // V11.62 — commandes FINALES seulement : chargées après la clôture des ventes (10h la veille de la distrib).
           //   Chargement de 7h (prépa du vendredi avancée) = commandes partielles → pas de « À retirer » (on retirerait ce qui sera vendu).
-          const closeAt = new Date(addDays(day, -1) + 'T10:00:00').getTime();
-          const atMs = Math.max(new Date((d && d.uploadedAt) || 0).getTime() || 0, new Date((d && d.psLoadedAt) || 0).getTime() || 0);
-          const final = orders.length > 0 && atMs >= closeAt;
+          // V12.11 — même règle partout (kbOrdersFinal) : ancien site rechargé après 10h, la synchro PrestaShop seule ne suffit pas
+          const final = orders.length > 0 && kbOrdersFinal(day, d);
           setSt({ ready: true, loaded: final, partial: orders.length > 0 && !final, byId, byName, byProd, count: orders.filter(o => o && !o._test).length, at: (d && (d.psLoadedAt || d.uploadedAt)) || '' });
         };
         if (firebaseConfigured && fb && fb.onSnapshot) {
@@ -43733,16 +43772,53 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             g.forEach(i => { const have = Math.max(0, Math.round(kbDlcBase(i).qty || 0)); const take = Math.min(have, left); cmdOf[i.id] = take; left -= take; });
           });
         }
-        const list = real.filter(i => (!i.status || i.status === 'watch') && i.dlc && kbDlcToRemove(i, today))
+        // V12.11 — déjà retiré AUJOURD'HUI (même produit + même DLC) → ne repasse pas « à retirer » :
+        //   • ligne rouverte par une ressaisie d'inventaire (statut remis à « watch » mais retirerDay/lossId d'aujourd'hui) ;
+        //   • 2e ligne (doublon) qui existait déjà au moment du retrait.
+        const doneKey = {};
+        real.forEach(i => { if (i.retirerDay === today && (i.status === 'rob' || i.status === 'perte')) { const k = kbDlcGroupKey(i) + '|' + i.dlc; if (!doneKey[k] || String(i.resolvedAt || '') > doneKey[k]) doneKey[k] = String(i.resolvedAt || ''); } });
+        const dejaRetire = (i) => (i.retirerDay === today && !!i.lossId) || (() => { const at = doneKey[kbDlcGroupKey(i) + '|' + i.dlc]; return !!at && String(i.createdAt || '') <= at; })();
+        const cand = real.filter(i => (!i.status || i.status === 'watch') && i.dlc && kbDlcToRemove(i, today) && !dejaRetire(i))
           .map(i => { const need = kbDlcMinDays(i); const early = kbDlcValid(i.dlc) && dlcDaysLeft(i.dlc, nextDistrib) >= need ? kbDlcAnticipe(i, today, need) : null;
             return { ...i, need, early, cmd: cmdOf[i.id] || 0, days: kbDlcValid(i.dlc) ? dlcDaysLeft(i.dlc, today) : null }; })
           .sort((a, b) => String(a.dlc).localeCompare(String(b.dlc)) || String(a.produit).localeCompare(String(b.produit)));
+        // V12.11 — lot qui part ENTIÈREMENT dans les commandes de la prochaine distrib : rien à faire pour le dispatcheur
+        //   → n'apparaît pas ; il est clôturé tout seul (écoulé · commandes, pas de perte) par useDlcAutoCommandes.
+        const auto = ordersLoaded ? cand.filter(i => { const q = Math.max(0, Math.round(kbDlcBase(i).qty || 0)); return q > 0 && i.cmd >= q; }) : [];
+        const autoIds = new Set(auto.map(i => i.id));
+        const list = cand.filter(i => !autoIds.has(i.id));
+        // V12.11 — lignes déjà retirées mais rouvertes par une ressaisie d'inventaire → statut remis comme avant (réparé tout seul)
+        const reopened = real.filter(i => (!i.status || i.status === 'watch') && i.lossId && i.retirerDay && (i.outcome === 'rob' || i.outcome === 'partage') && (Number(i.qtyRetired) || 0) > 0);
+        // V12.11 — DLC la plus courte encore en rayon, par produit → « prends d'abord la DLC … » en prépa
+        const firstDlc = {};
+        real.forEach(i => { if ((i.status && i.status !== 'watch') || !kbDlcValid(i.dlc) || i.dlc < today) return;
+          [i.productId ? 'id:' + i.productId : '', 'n:' + kbDlcKeyName(i.produit, i.producteur)].filter(Boolean).forEach(k => { if (!firstDlc[k] || i.dlc < firstDlc[k]) firstDlc[k] = i.dlc; }); });
         const done = real.filter(i => i.retirerDay === today && i.status && i.status !== 'watch')
           .sort((a, b) => String(b.resolvedAt || '').localeCompare(String(a.resolvedAt || '')));
         const corr = ordersLoaded ? done.filter(i => (i.status === 'rob' || i.status === 'perte') && !i.corrDone && (Number(i.qtyRetired) || 0) > 0 && (cmdOf[i.id] || 0) > 0)
           .map(i => ({ ...i, remettre: Math.min(Number(i.qtyRetired) || 0, cmdOf[i.id] || 0) })) : [];
-        return { ready: true, list, done, corr, total: list.length, morning, today, nextDistrib, ordersLoaded, ordersPartial: !!od.partial, ordersCount: od.count, ordersAt: od.at };
+        return { ready: true, list, auto, reopened, firstDlc, done, corr, total: list.length, morning, today, nextDistrib, ordersLoaded, ordersPartial: !!od.partial, ordersCount: od.count, ordersAt: od.at };
       }, [items, today, rules, od]);
+    }
+    // V12.11 — DLC la plus courte suivie pour un produit (prépa : « prends d'abord la DLC … »)
+    function kbDlcFirstFor(board, id, produit, producteur) {
+      if (!board || !board.firstDlc) return '';
+      return (id && board.firstDlc['id:' + id]) || board.firstDlc['n:' + kbDlcKeyName(produit, producteur)] || '';
+    }
+    // V12.11 — clôture automatique des lots entièrement commandés (idempotent : même écriture depuis n'importe quel poste)
+    function useDlcAutoCommandes(board, session) {
+      const sig = board && board.ready ? (board.ordersLoaded ? (board.auto || []).map(i => i.id + ':' + i.cmd).join(',') : '') + '#' + (board.reopened || []).map(i => i.id).join(',') : '';
+      React.useEffect(() => {
+        if (!sig || sig === '#' || !session || !(session.role === 'prep' || session.role === 'master' || session.isMaster)) return;
+        const now = new Date().toISOString();
+        (board.reopened || []).forEach(i => {
+          storage.setDoc('dlc_watch', i.id, { status: i.outcome === 'rob' ? 'rob' : 'perte' }).catch(() => {});
+        });
+        if (!board.ordersLoaded) return;
+        (board.auto || []).forEach(i => {
+          storage.setDoc('dlc_watch', i.id, { status: 'ecoule', qtyRetired: 0, qtyCmd: Number(i.cmd) || 0, retirerDay: board.today, outcome: 'commandes', resolvedAt: now, resolvedBy: 'auto (commandes du ' + formatDateShort(board.nextDistrib) + ')' }).catch(() => {});
+        });
+      }, [sig]);
     }
 
     // ---- V11.27 — correction : produits retirés alors qu'ils partent dans les commandes ----
@@ -44234,6 +44310,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     function DlcMorningPopup({ session, setTab }) {
       const showToast = React.useContext(ToastContext);
       const board = useDlcBoard();
+      useDlcAutoCommandes(board, session); // V12.11
       const lv = useStockLevels(board.nextDistrib);
       const sales = useDlcSales(board.list);
       const [code, setCode] = React.useState('');
@@ -44374,6 +44451,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     function DlcWatchPage({ session, products, catalogue }) {
       const showToast = React.useContext(ToastContext);
       const board = useDlcBoard();
+      useDlcAutoCommandes(board, session); // V12.11
       const lv = useStockLevels(board.nextDistrib);
       const sales = useDlcSales(board.list);
       const [sheet, setSheet] = React.useState(null);     // { i, qty }
@@ -44507,9 +44585,9 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <div style={{ fontSize: 24, fontWeight: 700, lineHeight: 1.15 }}>{kbProdName(i.produit)}</div>
                     {i.producteur && <div style={{ fontSize: 14, color: 'var(--ink-mute)' }}>{i.producteur}</div>}
                     <span style={{ display: 'inline-block', marginTop: 6, background: d != null && d <= 0 ? '#c62828' : '#b26a00', color: '#fff', borderRadius: 10, padding: '4px 12px', fontWeight: 700, fontSize: 17 }}>DLC {kbDlcFmt(i.dlc, today)} · {tag}</span>
-                    <DlcRotationLine info={e} today={today} />
+                    <DlcRotationLine info={e} today={today} full={!!(session && (session.role === 'master' || session.isMaster))} />
                     {i.need > kbDlcRules().minDays && <div style={{ fontSize: 14, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>📏 Règle fournisseur : DLC client ≥ J+{i.need}</div>}
-                    {i.early && <div style={{ fontSize: 15, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>⏩ À retirer dès aujourd'hui : au prochain contrôle ({formatDateShort(i.early.nextCheck)}) il ne serait plus vendable et plus aucune navette ROB ne partirait avant la DLC → navette {i.early.navette.label}</div>}
+                    {i.early && <div style={{ fontSize: 15, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>⏩ Plus vendable au prochain contrôle ({formatDateShort(i.early.nextCheck)}) → part à ROB aujourd'hui ({i.early.navette.label})</div>}
                   </div>
                   <div style={{ textAlign: 'center', minWidth: 86, background: '#c62828', color: '#fff', borderRadius: 14, padding: '6px 8px' }}>
                     <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase' }}>À retirer</div>

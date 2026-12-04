@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.10) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.11) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.10';
+const APP_VERSION = 'V12.11';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -21201,8 +21201,18 @@ function InventoryPage({
       showToast(`📅 DLC notée (${days}j) — longue, pas de suivi`);
       return;
     }
-    const id = `dlcw_inv_${productId}_${dlcDate}`;
+    let id = `dlcw_inv_${productId}_${dlcDate}`;
     const now = new Date().toISOString();
+    try {
+      const ex = await storage.getDoc('dlc_watch', id);
+      if (ex && ex.status && ex.status !== 'watch') {
+        if (ex.retirerDay === todayKey()) {
+          showToast(`✅ DLC notée · ${p?.name || 'ce produit'} (DLC ${dlcDate.slice(8, 10)}/${dlcDate.slice(5, 7)}) déjà traité aujourd'hui${ex.resolvedBy ? ' par ' + ex.resolvedBy : ''}`);
+          return;
+        }
+        id = `dlcw_inv_${productId}_${dlcDate}_${invDate}`;
+      }
+    } catch (e) {}
     try {
       await storage.setDoc('dlc_watch', id, {
         produit: p?.name || '',
@@ -39175,8 +39185,10 @@ function kbStaleOrdersWhy(distribDay, newestMs, count, prev, nowMs) {
 function kbOrdersFinal(distribDay, d) {
   if (!d || !(d.orders || []).length) return false;
   const closeAt = new Date(addDays(distribDay, -1) + 'T10:00:00').getTime();
-  const atMs = Math.max(new Date(d.uploadedAt || 0).getTime() || 0, new Date(d.psLoadedAt || 0).getTime() || 0);
-  return atMs >= closeAt;
+  const ms = x => new Date(x || 0).getTime() || 0;
+  const hasAnc = (d.orders || []).some(o => o && !o._ps && !o._test && o.site !== 'TPM');
+  if (hasAnc) return (ms(d.ancAt) || ms(d.uploadedAt)) >= closeAt;
+  return Math.max(ms(d.uploadedAt), ms(d.psLoadedAt)) >= closeAt;
 }
 function kbMepWord(site, n) {
   const s = String(site || '').toUpperCase();
@@ -49086,7 +49098,21 @@ function PrepaDuJourPage({
         className: "pdj-wrange"
       }, "⚖️ Fourchette : ", React.createElement("b", null, weightOf(ps.po[0]))), othersOn(openProd).length > 0 && React.createElement("div", {
         className: "pdj-pres"
-      }, "👥 Aussi sur ce produit : ", othersOn(openProd).join(', '))), React.createElement("div", {
+      }, "👥 Aussi sur ce produit : ", othersOn(openProd).join(', ')), (() => {
+        const fd = kbDlcFirstFor(dlcBoard, ps.po[0].id, openProd, ps.po[0].producer);
+        return fd ? React.createElement("div", {
+          style: {
+            marginTop: 6,
+            background: '#fff3e0',
+            border: '2px solid #ef6c00',
+            borderRadius: 10,
+            padding: '6px 10px',
+            fontSize: 18,
+            fontWeight: 800,
+            color: '#bf360c'
+          }
+        }, "📅 Prends d'abord la DLC ", kbDlcFmt(fd, dlcBoard.today)) : null;
+      })()), React.createElement("div", {
         className: "pdj-dcount" + (ps.fin ? " ok" : "")
       }, ps.dn, React.createElement("span", null, "/", ps.tot))), ps.po.some(r => (r.qty || 1) > 1) && React.createElement("div", {
         className: "pdj-multihint"
@@ -94291,6 +94317,7 @@ function AdminPage({
         orders: [...res.orders, ...psKeep],
         uploadedBy: session.name,
         uploadedAt: new Date().toISOString(),
+        ancAt: new Date().toISOString(),
         count: res.orders.length,
         source: 'v4-json',
         targetDate: dayKey,
@@ -94463,7 +94490,7 @@ function AdminPage({
         psTest: false,
         psCount: 0,
         uploadedBy: session.name,
-        uploadedAt: new Date().toISOString()
+        uploadedAt: existing.uploadedAt || new Date().toISOString()
       });
       setPsResult(null);
       showToast(`✓ ${n} commande(s) PrestaShop retirée(s)`);
@@ -94500,7 +94527,7 @@ function AdminPage({
       await storage.setDoc(`day_${progmagDate}_orders`, 'data', {
         orders: merged,
         uploadedBy: session.name,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: existing && existing.uploadedAt || new Date().toISOString(),
         count: merged.length,
         source: src,
         targetDate: progmagDate
@@ -94604,6 +94631,7 @@ function AdminPage({
         orders,
         uploadedBy: session.name,
         uploadedAt: new Date().toISOString(),
+        ancAt: new Date().toISOString(),
         count: orders.length,
         statusCount,
         targetDate
@@ -96121,8 +96149,31 @@ function kbDlcInfo(i, lv, sales) {
 }
 function DlcRotationLine({
   info,
-  today
+  today,
+  full
 }) {
+  if (!full) {
+    const small = [];
+    if (info.atDlc) small.push(`compté ×${info.atDlc} (${info.from === today ? 'aujourd’hui' : 'inventaire ' + formatDateShort(info.from)})`);
+    if (info.stockTh != null) small.push(`stock théorique ×${info.stockTh}`);
+    return React.createElement("div", {
+      style: {
+        marginTop: 4,
+        lineHeight: 1.3
+      }
+    }, info.cmd > 0 && React.createElement("div", {
+      style: {
+        fontSize: 16,
+        color: '#1565c0',
+        fontWeight: 800
+      }
+    }, "\uD83D\uDED2 Laisse \xD7", info.cmd, " en rayon : ils sont command\xE9s"), small.length > 0 && React.createElement("div", {
+      style: {
+        fontSize: 12,
+        color: 'var(--ink-mute)'
+      }
+    }, small.join(' · ')));
+  }
   const bits = [];
   if (info.atDlc) bits.push(`×${info.atDlc} à cette DLC (${info.from === today ? 'vu aujourd’hui' : 'inventaire ' + formatDateShort(info.from)})`);
   if (info.stockTh != null) bits.push(`stock théorique ×${info.stockTh}`);
@@ -96182,9 +96233,7 @@ function useDlcNextOrders(day) {
           byProd[kp] = (byProd[kp] || 0) + q;
         });
       });
-      const closeAt = new Date(addDays(day, -1) + 'T10:00:00').getTime();
-      const atMs = Math.max(new Date(d && d.uploadedAt || 0).getTime() || 0, new Date(d && d.psLoadedAt || 0).getTime() || 0);
-      const final = orders.length > 0 && atMs >= closeAt;
+      const final = orders.length > 0 && kbOrdersFinal(day, d);
       setSt({
         ready: true,
         loaded: final,
@@ -96269,7 +96318,18 @@ function useDlcBoard() {
         });
       });
     }
-    const list = real.filter(i => (!i.status || i.status === 'watch') && i.dlc && kbDlcToRemove(i, today)).map(i => {
+    const doneKey = {};
+    real.forEach(i => {
+      if (i.retirerDay === today && (i.status === 'rob' || i.status === 'perte')) {
+        const k = kbDlcGroupKey(i) + '|' + i.dlc;
+        if (!doneKey[k] || String(i.resolvedAt || '') > doneKey[k]) doneKey[k] = String(i.resolvedAt || '');
+      }
+    });
+    const dejaRetire = i => i.retirerDay === today && !!i.lossId || (() => {
+      const at = doneKey[kbDlcGroupKey(i) + '|' + i.dlc];
+      return !!at && String(i.createdAt || '') <= at;
+    })();
+    const cand = real.filter(i => (!i.status || i.status === 'watch') && i.dlc && kbDlcToRemove(i, today) && !dejaRetire(i)).map(i => {
       const need = kbDlcMinDays(i);
       const early = kbDlcValid(i.dlc) && dlcDaysLeft(i.dlc, nextDistrib) >= need ? kbDlcAnticipe(i, today, need) : null;
       return {
@@ -96280,6 +96340,20 @@ function useDlcBoard() {
         days: kbDlcValid(i.dlc) ? dlcDaysLeft(i.dlc, today) : null
       };
     }).sort((a, b) => String(a.dlc).localeCompare(String(b.dlc)) || String(a.produit).localeCompare(String(b.produit)));
+    const auto = ordersLoaded ? cand.filter(i => {
+      const q = Math.max(0, Math.round(kbDlcBase(i).qty || 0));
+      return q > 0 && i.cmd >= q;
+    }) : [];
+    const autoIds = new Set(auto.map(i => i.id));
+    const list = cand.filter(i => !autoIds.has(i.id));
+    const reopened = real.filter(i => (!i.status || i.status === 'watch') && i.lossId && i.retirerDay && (i.outcome === 'rob' || i.outcome === 'partage') && (Number(i.qtyRetired) || 0) > 0);
+    const firstDlc = {};
+    real.forEach(i => {
+      if (i.status && i.status !== 'watch' || !kbDlcValid(i.dlc) || i.dlc < today) return;
+      [i.productId ? 'id:' + i.productId : '', 'n:' + kbDlcKeyName(i.produit, i.producteur)].filter(Boolean).forEach(k => {
+        if (!firstDlc[k] || i.dlc < firstDlc[k]) firstDlc[k] = i.dlc;
+      });
+    });
     const done = real.filter(i => i.retirerDay === today && i.status && i.status !== 'watch').sort((a, b) => String(b.resolvedAt || '').localeCompare(String(a.resolvedAt || '')));
     const corr = ordersLoaded ? done.filter(i => (i.status === 'rob' || i.status === 'perte') && !i.corrDone && (Number(i.qtyRetired) || 0) > 0 && (cmdOf[i.id] || 0) > 0).map(i => ({
       ...i,
@@ -96288,6 +96362,9 @@ function useDlcBoard() {
     return {
       ready: true,
       list,
+      auto,
+      reopened,
+      firstDlc,
       done,
       corr,
       total: list.length,
@@ -96300,6 +96377,34 @@ function useDlcBoard() {
       ordersAt: od.at
     };
   }, [items, today, rules, od]);
+}
+function kbDlcFirstFor(board, id, produit, producteur) {
+  if (!board || !board.firstDlc) return '';
+  return id && board.firstDlc['id:' + id] || board.firstDlc['n:' + kbDlcKeyName(produit, producteur)] || '';
+}
+function useDlcAutoCommandes(board, session) {
+  const sig = board && board.ready ? (board.ordersLoaded ? (board.auto || []).map(i => i.id + ':' + i.cmd).join(',') : '') + '#' + (board.reopened || []).map(i => i.id).join(',') : '';
+  React.useEffect(() => {
+    if (!sig || sig === '#' || !session || !(session.role === 'prep' || session.role === 'master' || session.isMaster)) return;
+    const now = new Date().toISOString();
+    (board.reopened || []).forEach(i => {
+      storage.setDoc('dlc_watch', i.id, {
+        status: i.outcome === 'rob' ? 'rob' : 'perte'
+      }).catch(() => {});
+    });
+    if (!board.ordersLoaded) return;
+    (board.auto || []).forEach(i => {
+      storage.setDoc('dlc_watch', i.id, {
+        status: 'ecoule',
+        qtyRetired: 0,
+        qtyCmd: Number(i.cmd) || 0,
+        retirerDay: board.today,
+        outcome: 'commandes',
+        resolvedAt: now,
+        resolvedBy: 'auto (commandes du ' + formatDateShort(board.nextDistrib) + ')'
+      }).catch(() => {});
+    });
+  }, [sig]);
 }
 async function kbDlcCorrSendMail(day, nextDistrib, by) {
   const arr = await storage.getAll('dlc_watch').catch(() => []);
@@ -97695,6 +97800,7 @@ function DlcMorningPopup({
 }) {
   const showToast = React.useContext(ToastContext);
   const board = useDlcBoard();
+  useDlcAutoCommandes(board, session);
   const lv = useStockLevels(board.nextDistrib);
   const sales = useDlcSales(board.list);
   const [code, setCode] = React.useState('');
@@ -98144,6 +98250,7 @@ function DlcWatchPage({
 }) {
   const showToast = React.useContext(ToastContext);
   const board = useDlcBoard();
+  useDlcAutoCommandes(board, session);
   const lv = useStockLevels(board.nextDistrib);
   const sales = useDlcSales(board.list);
   const [sheet, setSheet] = React.useState(null);
@@ -98526,7 +98633,8 @@ function DlcWatchPage({
       }
     }, "DLC ", kbDlcFmt(i.dlc, today), " \xB7 ", tag), React.createElement(DlcRotationLine, {
       info: e,
-      today: today
+      today: today,
+      full: !!(session && (session.role === 'master' || session.isMaster))
     }), i.need > kbDlcRules().minDays && React.createElement("div", {
       style: {
         fontSize: 14,
@@ -98541,7 +98649,7 @@ function DlcWatchPage({
         color: '#6e4a9c',
         marginTop: 4
       }
-    }, "\u23E9 \xC0 retirer d\xE8s aujourd'hui : au prochain contr\xF4le (", formatDateShort(i.early.nextCheck), ") il ne serait plus vendable et plus aucune navette ROB ne partirait avant la DLC \u2192 navette ", i.early.navette.label)), React.createElement("div", {
+    }, "\u23E9 Plus vendable au prochain contr\xF4le (", formatDateShort(i.early.nextCheck), ") \u2192 part \xE0 ROB aujourd'hui (", i.early.navette.label, ")")), React.createElement("div", {
       style: {
         textAlign: 'center',
         minWidth: 86,
