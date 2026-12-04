@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.15) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.16) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.15';
+const APP_VERSION = 'V12.16';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -33882,11 +33882,22 @@ async function kbSendDromy(day, by, opts) {
     includeTest: false,
     day
   });
-  if (!rows.length) return {
-    ok: false,
-    skipped: true,
-    error: 'Aucune livraison à domicile ce jour'
-  };
+  if (!rows.length) {
+    const lg0 = {
+      ok: false,
+      skipped: true,
+      error: 'Aucune livraison à domicile ce jour',
+      at: new Date().toISOString(),
+      by: by || '—',
+      auto: !!(opts && opts.auto)
+    };
+    try {
+      await storage.setDoc(`day_${day}_prep`, 'dromy', {
+        sent: lg0
+      });
+    } catch (_) {}
+    return lg0;
+  }
   const defS = kbDromyDefaultSlot(day, cfg);
   const csv = buildDromyCsv(day, rows, cfg);
   const b64 = btoa(unescape(encodeURIComponent(csv)));
@@ -33927,10 +33938,66 @@ async function kbSendDromy(day, by, opts) {
   };
   try {
     await storage.setDoc(`day_${day}_prep`, 'dromy', {
-      sent: log
+      sent: log,
+      tries: (opts && opts.tries || 0) + 1
     });
   } catch (_) {}
   return log;
+}
+async function kbDromyAuto(day, by, alreadyOk) {
+  if (alreadyOk) return null;
+  const cfg = await storage.getDoc('app_config', 'dromy').catch(() => null);
+  if (!cfg || !cfg.enabled) return null;
+  const d = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
+  if (d && d.sent && (d.sent.ok || d.sent.skipped)) return null;
+  if ((d && d.tries) >= 5) return null;
+  const now = Date.now();
+  if (d && d.lockAt && now - Date.parse(d.lockAt) < 3 * 60000) return null;
+  const lockAt = new Date(now).toISOString();
+  await storage.setDoc(`day_${day}_prep`, 'dromy', {
+    lockAt,
+    lockBy: by || '—'
+  });
+  await new Promise(r => setTimeout(r, 1500));
+  const d2 = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
+  if (!d2 || d2.lockAt !== lockAt || d2.sent && d2.sent.ok) return null;
+  return kbSendDromy(day, by, {
+    auto: true,
+    tries: d2 && d2.tries || 0
+  });
+}
+function KbDromyAutoRun({
+  by
+}) {
+  React.useEffect(() => {
+    let stop = false,
+      busy = false;
+    const tick = async () => {
+      if (stop || busy) return;
+      busy = true;
+      try {
+        const days = [addDays(todayKey(), 1), addDays(todayKey(), 2)];
+        if (new Date().getHours() < 8) days.unshift(todayKey());
+        for (const d of days) {
+          const m = await storage.getDoc(`day_${d}_prep`, 'meta').catch(() => null);
+          if (!m || !(m.closed || m.domClosed)) continue;
+          const at = Date.parse(m.closedAt || m.domClosedAt || '') || 0;
+          if (at && Date.now() - at < 3 * 60000) continue;
+          await kbDromyAuto(d, (by || 'auto') + ' (auto)', !!m.domDromyOk);
+        }
+      } catch (_) {} finally {
+        busy = false;
+      }
+    };
+    const t0 = setTimeout(tick, 45000),
+      iv = setInterval(tick, 5 * 60000);
+    return () => {
+      stop = true;
+      clearTimeout(t0);
+      clearInterval(iv);
+    };
+  }, [by]);
+  return null;
 }
 function generatePainPDF(day, siteBlocks, recap) {
   const {
@@ -43248,11 +43315,24 @@ function kbParsePrepDocs(arr) {
 }
 async function kbClientMailsLoad(day) {
   const [od, prepArr, lmArr, lieux] = await Promise.all([storage.getDoc(`day_${day}_orders`, 'data').catch(() => null), storage.getAll(`day_${day}_prep`).catch(() => []), storage.getAll(`day_${day}_lastminute`).catch(() => []), kbLieuxLoad()]);
+  const domSlots = {};
+  try {
+    if ((od && od.orders || []).some(o => String(o.site || '').toUpperCase() === 'DOM')) {
+      const dd = await kbLoadDayData(day);
+      kbDomRows(dd, {
+        includeTest: false,
+        day
+      }).forEach(r => {
+        domSlots[r.client] = r.slot ? `${r.slot.start}-${r.slot.end}` : '';
+      });
+    }
+  } catch (_) {}
   return {
     orders: od && od.orders || [],
     prep: kbParsePrepDocs(prepArr),
     lastmin: lmArr || [],
-    lieux
+    lieux,
+    domSlots
   };
 }
 function kbClientMailsClients(day, data) {
@@ -43261,6 +43341,7 @@ function kbClientMailsClients(day, data) {
     prep,
     lastmin
   } = data;
+  const domSlots = data.domSlots || {};
   const by = {};
   orders.forEach(o => {
     if (o._test) return;
@@ -43280,7 +43361,7 @@ function kbClientMailsClients(day, data) {
     const em = String(o.email || '').trim().toLowerCase();
     if (em && /@/.test(em) && !c.emails.includes(em)) c.emails.push(em);
     if (!c.firstname) c.firstname = String(o.firstname || '').trim() || (kbSplitName ? kbSplitName(o).firstname || '' : '');
-    if (!c.slot && o.slot) c.slot = o.slot;
+    if (site === 'DOM' && domSlots[name] != null) c.slot = domSlots[name];else if (!c.slot && o.slot) c.slot = o.slot;
     (o.casiersFrais && o.casiersFrais.length ? o.casiersFrais : o.casiersSec || []).forEach(n => {
       const v = String(n).trim();
       if (v && !c.jsonCas.includes(v)) c.jsonCas.push(v);
@@ -43595,7 +43676,7 @@ function kbClientMailsBuild(day, data, cfg, nowMs) {
       return;
     }
     const lieu = data.lieux.sites[c.site] || null;
-    const hours = c.site === 'DOM' && kbSlotParse(c.slot) || kbLieuHours(data.lieux, c.site, day);
+    const hours = c.site === 'DOM' ? kbSlotParse(c.slot) || kbDomDayWindow(day) : kbLieuHours(data.lieux, c.site, day);
     const startMs = hours ? new Date(`${day}T${hours.start}:00`).getTime() : null;
     const endMs = hours ? new Date(`${day}T${hours.end}:00`).getTime() : null;
     const realTo = c.emails.join(', ');
@@ -48395,6 +48476,9 @@ function PrepaDuJourPage({
     if (kbCasSelf(day)) kbCasBilanRun(day, user).then(b => {
       if (b) showToast(`🧠 Casiers : ${b.total.pct} % juste aujourd'hui → ${b.total.pctApres} % avec ce que l'appli vient d'apprendre`);
     }).catch(() => {});
+    kbDromyAuto(day, user, prep.dom && prep.dom.dromyOk).then(lg => {
+      if (lg) showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique');
+    }).catch(e => showToast('⚠️ Envoi Dromy : ' + e.message));
     if (KB_COHABITATION) kbAncienLaunch(day, user).then(ar => showToast(ar && ar.ok ? `🤖 Ancien site : report lancé${ar.result && ar.result.n ? ` (${ar.result.n} produits)` : ''}` : ar && ar.pending ? '🤖 Ancien site : report déjà en cours' : '⚠️ Report ancien site non lancé : ' + (ar && ar.error || '?') + ' — nouvel essai automatique')).catch(e => showToast('⚠️ Report ancien site : ' + e.message));
     if (rungisList && rungisList.length) {
       try {
@@ -48409,17 +48493,6 @@ function PrepaDuJourPage({
       if (rj.skipped) showToast('🥬 Rajout F&L Rungis : déjà envoyé pour ce jour');else if (rj.empty) showToast('🥬 Aucun rajout F&L à demander à Rungis' + (rj.todo ? ` (${rj.todo} produit(s) à rapprocher — Henry/Raimbaud prévenus)` : ''));else showToast(rj.ok ? `🥬 Rajout F&L envoyé à Rungis : ${rj.count} produit(s) · ${rj.colis} colis${rj.todo ? ` · ${rj.todo} à rapprocher (Master › F&L)` : ''}` : '⚠️ Rajout F&L Rungis non envoyé : ' + rj.error + ' — Master › Fruits & légumes');
     } catch (e) {
       showToast('⚠️ Rajout F&L Rungis non envoyé : ' + e.message + ' — Master › Fruits & légumes');
-    }
-    try {
-      const cfgD = await storage.getDoc('app_config', 'dromy');
-      if (cfgD && cfgD.enabled && !(prep.dom && prep.dom.dromyOk)) {
-        const lg = await kbSendDromy(day, user, {
-          auto: true
-        });
-        showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — renvoyer depuis Pilotage › Dromy');
-      }
-    } catch (e) {
-      showToast('⚠️ Envoi Dromy : ' + e.message);
     }
     try {
       const cm = await kbStageClientMails(day, user, {
@@ -50511,6 +50584,7 @@ function PrepDispatchPage({
   const [dayOrders, setDayOrders] = React.useState([]);
   const [prepSt, setPrepSt] = React.useState(null);
   const [ndDone, setNdDone] = React.useState({});
+  const [lmAsk, setLmAsk] = React.useState(null);
   React.useEffect(() => {
     if (!day) {
       setDispatchData({});
@@ -50782,6 +50856,29 @@ function PrepDispatchPage({
     } catch (e) {
       showToast('Erreur : ' + e.message);
     }
+  };
+  const pasArriveSites = async (produit, sites) => {
+    const nk = normalizeText(kbProdName(produit));
+    const c = lmCertain.find(x => x.produit === produit) || lmCertain.find(x => normalizeText(kbProdName(x.produit)) === nk);
+    if (!c) {
+      showToast('Produit introuvable dans les commandes → onglet 🚚 Dernière minute › ❌ Pas arrivé');
+      return;
+    }
+    const inS = k => sites.includes(String(k).split('||')[0]);
+    const bySite = {};
+    for (const st of sites) if (c.bySite[st]) bySite[st] = c.bySite[st];
+    const part = {
+      ...c,
+      keys: c.keys.filter(inS),
+      pks: new Set([...c.pks].filter(inS)),
+      bySite,
+      qty: Object.values(bySite).reduce((t, q) => t + q, 0)
+    };
+    if (!part.keys.length) {
+      showToast('Aucun client à passer en rupture pour ces lieux');
+      return;
+    }
+    await pasArrive(part);
   };
   const sitesLoaded = Object.keys(dispatchData || {});
   if (!day) {
@@ -51119,7 +51216,26 @@ function PrepDispatchPage({
   })();
   const ndKey = (site, kind, produit) => site + '||' + kind + '||' + produit;
   const ndDoneCount = Object.entries(ndData.bySite).reduce((t, [site, r]) => t + r.n.filter(p => ndDone[ndKey(site, 'n', p.produit)]).length + r.l.filter(p => ndDone[ndKey(site, 'l', p.produit)]).length, 0);
-  const setNdFait = async (keys, on) => {
+  const lmCertainPending = keys => (keys || []).filter(k => {
+    if (ndDone[k]) return false;
+    const seg = String(k).split('||');
+    if (seg.length < 3 || seg[1] !== 'l') return false;
+    const site = seg[0],
+      produit = seg.slice(2).join('||'),
+      r = ndData.bySite[site];
+    return !!(r && r.l.some(p => p.produit === produit && p.certain));
+  });
+  const setNdFait = async (keys, on, opts) => {
+    if (on && !(opts && opts.confirmed)) {
+      const pend = lmCertainPending(keys);
+      if (pend.length) {
+        setLmAsk({
+          keys,
+          pend
+        });
+        return;
+      }
+    }
     const who = session.name || 'prépa';
     const before = ndDoneCount;
     try {
@@ -51128,7 +51244,10 @@ function PrepDispatchPage({
         if (on) await storage.setDoc(`day_${day}_prep`, id, {
           v: 'done',
           by: who,
-          at: new Date().toISOString()
+          at: new Date().toISOString(),
+          ...(opts && opts.confirmed ? {
+            arr: true
+          } : {})
         }, {
           replace: true
         });else await storage.deleteDoc(`day_${day}_prep`, id).catch(() => {});
@@ -51387,7 +51506,114 @@ function PrepDispatchPage({
   const mndCur = mndTab || (mndTabs.find(t => t.n > 0) || mndTabs[0]).id;
   return React.createElement("div", {
     className: "stack"
-  }, React.createElement("div", {
+  }, lmAsk && (() => {
+    const seg0 = String(lmAsk.pend[0]).split('||'),
+      produit = seg0.slice(2).join('||');
+    const sites = [...new Set(lmAsk.pend.map(k => String(k).split('||')[0]))];
+    const qOf = st => {
+      const r = ndData.bySite[st];
+      const p = r && r.l.find(x => x.produit === produit);
+      return p ? p.qty : 0;
+    };
+    const close = () => setLmAsk(null);
+    const big = {
+      display: 'block',
+      width: '100%',
+      fontSize: 20,
+      fontWeight: 700,
+      padding: '16px 12px',
+      borderRadius: 14,
+      cursor: 'pointer',
+      marginTop: 10
+    };
+    return React.createElement("div", {
+      className: "modal-backdrop",
+      style: {
+        zIndex: 1000
+      },
+      onClick: e => {
+        if (e.target === e.currentTarget) close();
+      }
+    }, React.createElement("div", {
+      className: "modal",
+      style: {
+        maxWidth: 460
+      }
+    }, React.createElement("div", {
+      style: {
+        fontSize: 15,
+        fontWeight: 700,
+        color: '#7b1fa2'
+      }
+    }, "\uD83D\uDFE3 Derni\xE8re minute CERTAIN"), React.createElement("h2", {
+      style: {
+        margin: '4px 0 6px',
+        fontSize: 24,
+        lineHeight: 1.2
+      }
+    }, kbProdName(produit), " : est-il ARRIV\xC9 \xE0 PDP ?"), React.createElement("div", {
+      style: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        gap: 8,
+        margin: '8px 0'
+      }
+    }, sites.map(st => React.createElement("span", {
+      key: st,
+      style: {
+        fontSize: 20,
+        fontWeight: 700,
+        padding: '4px 12px',
+        borderRadius: 10,
+        border: '3px solid ' + kbSiteColor(st),
+        background: '#fff'
+      }
+    }, st, " \xD7 ", qOf(st)))), React.createElement("p", {
+      style: {
+        fontSize: 15,
+        margin: '6px 0 4px'
+      }
+    }, "Ce produit n'\xE9tait ", React.createElement("strong", null, "pas l\xE0"), " pendant la pr\xE9pa. Les clients le paient ", React.createElement("strong", null, "comme s'il \xE9tait livr\xE9"), "."), React.createElement("p", {
+      style: {
+        fontSize: 15,
+        margin: 0,
+        fontWeight: 700
+      }
+    }, "R\xE9ponds OUI seulement si tu l'as ", React.createElement("u", null, "dans les mains"), " et que tu l'as mis pour ces lieux."), React.createElement("button", {
+      style: {
+        ...big,
+        border: '3px solid #2e7d32',
+        background: '#2e7d32',
+        color: '#fff'
+      },
+      onClick: () => {
+        const ks = lmAsk.keys;
+        close();
+        setNdFait(ks, true, {
+          confirmed: true
+        });
+      }
+    }, "\u2705 OUI, arriv\xE9 et mis"), React.createElement("button", {
+      style: {
+        ...big,
+        border: '3px solid var(--danger)',
+        background: '#fff',
+        color: 'var(--danger)'
+      },
+      onClick: () => {
+        close();
+        pasArriveSites(produit, sites);
+      }
+    }, "\u274C NON, pas arriv\xE9 \u2192 rupture"), React.createElement("button", {
+      className: "btn-ghost",
+      style: {
+        ...big,
+        fontSize: 16,
+        padding: '10px'
+      },
+      onClick: close
+    }, "Je ne sais pas encore (rien n'est coch\xE9)")));
+  })(), React.createElement("div", {
     style: {
       display: 'flex',
       justifyContent: 'space-between',
@@ -94316,6 +94542,16 @@ function AdminPage({
       }
       const res = parseOrdersJSON(v4Orders, prodById, consById);
       const dayKey = res.dateKey || targetDate;
+      {
+        const dom = (res.orders || []).filter(o => String(o.site || '').toUpperCase() === 'DOM' && !o._test);
+        const sans = dom.filter(o => !kbSlotParse(o.slot));
+        if (dom.length && sans.length === dom.length && !window.confirm(`⚠️ CRÉNEAUX DOM ABSENTS\n\n${dom.length} commande(s) à domicile, AUCUNE avec son créneau.\nL'export vient sans doute de la vue orders-since-2023 : il faut exporter depuis la vue « orders-since-2026 » (Compass › kelbongoo-prod).\n\nOK = charger quand même (créneaux = plage du jour)\nAnnuler = refaire l'export`)) {
+          showToast('Chargement annulé : refais l\'export depuis orders-since-2026');
+          setBusy(false);
+          return;
+        }
+        if (dom.length && sans.length && sans.length < dom.length) showToast(`⚠️ ${sans.length}/${dom.length} client(s) DOM sans créneau dans le fichier → plage du jour (corrigeable : Master › DOM)`);
+      }
       try {
         const rawV4 = typeof v4Orders === 'string' ? JSON.parse(v4Orders) : v4Orders;
         const nPz = await kbSavePayzenPrivate(dayKey, rawV4);
@@ -101029,7 +101265,7 @@ function kbPrepEvent(docId, d, ctx, at, by, op) {
     if (d && d.v === 'done') return {
       ...base,
       type: 'nd',
-      label: '🥬 ND ✓ fait',
+      label: d.arr ? '🟣 Arrivé ✓ confirmé (ND fait)' : '🥬 ND ✓ fait',
       site: seg[0],
       produit: seg[seg.length - 1]
     };
@@ -109148,6 +109384,8 @@ function App() {
       setTab: setTab
     }), React.createElement(KbAncienAutoRun, {
       by: session.name
+    }), React.createElement(KbDromyAutoRun, {
+      by: session.name
     }), React.createElement(KbSupport, {
       session: effSession,
       tab: tab,
@@ -109328,6 +109566,8 @@ function App() {
     tab: tab,
     site: currentSite
   }), session.isMaster && React.createElement(KbAncienAutoRun, {
+    by: session.name
+  }), session.isMaster && React.createElement(KbDromyAutoRun, {
     by: session.name
   }), session.isMaster && React.createElement(KbPdpNotFoundMailer, null), session.isMaster && React.createElement(KbPdpCrateShortMailer, null), effSession.isMaster && React.createElement(KbMasterSidebar, {
     tab: tab,

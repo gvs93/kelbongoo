@@ -825,7 +825,15 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.15';
+    const APP_VERSION = 'V12.16';
+    // V12.16 (+) — DROMY : fichier envoyé en premier à la clôture (avant Rungis / F&L) + filet KbDromyAutoRun sur les postes master / prépa
+    //   (prépa ou DOM clôturé depuis 3 min, pas envoyé → envoi ; verrou 3 min entre postes ; 5 essais max).
+    //   CRÉNEAUX DOM : les mails clients prenaient l'horaire du LIEU DOM quand le client n'avait pas de créneau (→ tout le monde
+    //   « 9h-12h ») ; maintenant même créneau que le fichier Dromy (commande, fichier clients, corrigé au Master), sinon plage du jour.
+    //   Chargement : alerte si AUCUNE commande DOM n'a de créneau (export à faire depuis la vue orders-since-2026).
+    // V12.16 — Prépa › Manquants & ND : un produit 🟣 dernière minute CERTAIN ne se coche plus « ✓ Fait » directement →
+    //   question « est-il ARRIVÉ ? » : ✅ OUI arrivé et mis (doc nd| avec arr:true, historique « 🟣 Arrivé ✓ confirmé ») ·
+    //   ❌ NON → rupture pour les lieux touchés seulement (pasArrive) · « je ne sais pas » = rien. Vaut pour les 3 vues + onglet Dernière minute.
     // V12.15 — (04/12/2026) Master › Aujourd'hui : tuile ⚖️ MU du jour = % du jour en gros + « xx faits sur yy » (sachets du jour, plafonnés au besoin) ; « en cours : … » gardé dessous.
     // V12.14 — (04/12/2026) ✉️ Mail « DLC du jour à reporter » LE MATIN dès que la liste DLC est traitée (pour passer les commandes) ;
     //   à la clôture de la prépa, renvoyé seulement si une correction a changé les chiffres (« 🔁 MIS À JOUR — remplace le mail de HHhMM »).
@@ -18001,7 +18009,7 @@
       const cfg = (await storage.getDoc('app_config', 'dromy').catch(() => null)) || {};
       const data = await kbLoadDayData(day);
       const rows = kbDomRows(data, { includeTest: false, day });
-      if (!rows.length) return { ok: false, skipped: true, error: 'Aucune livraison à domicile ce jour' };
+      if (!rows.length) { const lg0 = { ok: false, skipped: true, error: 'Aucune livraison à domicile ce jour', at: new Date().toISOString(), by: by || '—', auto: !!(opts && opts.auto) }; try { await storage.setDoc(`day_${day}_prep`, 'dromy', { sent: lg0 }); } catch (_) {} return lg0; }
       const defS = kbDromyDefaultSlot(day, cfg);
       const csv = buildDromyCsv(day, rows, cfg);
       const b64 = btoa(unescape(encodeURIComponent(csv)));
@@ -18015,8 +18023,49 @@
       try { r = await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to, subject, body, attachment: { dataB64: b64, mimeType: 'text/csv', name: kbDromyFileName(day) } }); }
       catch (e) { r = { ok: false, error: e.message }; }
       const log = { at: new Date().toISOString(), by: by || '—', to, count: rows.length, cartons, ok: !!(r && r.ok), error: (r && r.ok) ? '' : String((r && r.error) || 'inconnue'), auto: !!(opts && opts.auto) };
-      try { await storage.setDoc(`day_${day}_prep`, 'dromy', { sent: log }); } catch (_) {}
+      try { await storage.setDoc(`day_${day}_prep`, 'dromy', { sent: log, tries: ((opts && opts.tries) || 0) + 1 }); } catch (_) {}
       return log;
+    }
+    // V12.16 — envoi AUTOMATIQUE Dromy (clôture prépa ou filet) : activé dans Pilotage › Dromy, une seule fois par jour,
+    //   verrou 3 min entre postes (pas de double envoi), 5 essais max (ensuite : alerte « Fichier Dromy pas envoyé » du Master).
+    async function kbDromyAuto(day, by, alreadyOk) {
+      if (alreadyOk) return null;
+      const cfg = await storage.getDoc('app_config', 'dromy').catch(() => null);
+      if (!cfg || !cfg.enabled) return null;
+      const d = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
+      if (d && d.sent && (d.sent.ok || d.sent.skipped)) return null;
+      if ((d && d.tries) >= 5) return null;
+      const now = Date.now();
+      if (d && d.lockAt && now - Date.parse(d.lockAt) < 3 * 60000) return null;
+      const lockAt = new Date(now).toISOString();
+      await storage.setDoc(`day_${day}_prep`, 'dromy', { lockAt, lockBy: by || '—' });
+      await new Promise(r => setTimeout(r, 1500));
+      const d2 = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
+      if (!d2 || d2.lockAt !== lockAt || (d2.sent && d2.sent.ok)) return null; // un autre poste a pris la main
+      return kbSendDromy(day, by, { auto: true, tries: (d2 && d2.tries) || 0 });
+    }
+    // Monté sur les postes master et prépa : prépa (ou DOM) clôturée depuis plus de 3 min et fichier Dromy pas parti → envoi.
+    function KbDromyAutoRun({ by }) {
+      React.useEffect(() => {
+        let stop = false, busy = false;
+        const tick = async () => {
+          if (stop || busy) return; busy = true;
+          try {
+            // jamais pour une livraison déjà commencée : aujourd'hui seulement avant 8h, sinon demain / après-demain
+            const days = [addDays(todayKey(), 1), addDays(todayKey(), 2)]; if (new Date().getHours() < 8) days.unshift(todayKey());
+            for (const d of days) {
+              const m = await storage.getDoc(`day_${d}_prep`, 'meta').catch(() => null);
+              if (!m || !(m.closed || m.domClosed)) continue;
+              const at = Date.parse(m.closedAt || m.domClosedAt || '') || 0;
+              if (at && Date.now() - at < 3 * 60000) continue; // laisse la clôture envoyer elle-même
+              await kbDromyAuto(d, (by || 'auto') + ' (auto)', !!m.domDromyOk);
+            }
+          } catch (_) {} finally { busy = false; }
+        };
+        const t0 = setTimeout(tick, 45000), iv = setInterval(tick, 5 * 60000);
+        return () => { stop = true; clearTimeout(t0); clearInterval(iv); };
+      }, [by]);
+      return null;
     }
 
     // ---------- PDF : dispatch pain (1 page A4 par lieu) ----------
@@ -21763,12 +21812,21 @@
         storage.getAll(`day_${day}_lastminute`).catch(() => []),
         kbLieuxLoad(),
       ]);
-      return { orders: (od && od.orders) || [], prep: kbParsePrepDocs(prepArr), lastmin: lmArr || [], lieux };
+      // V12.16 — créneau DOM = celui du fichier Dromy (kbDomRows : commande Mongo, fichier clients, créneau corrigé au Master)
+      const domSlots = {};
+      try {
+        if (((od && od.orders) || []).some(o => String(o.site || '').toUpperCase() === 'DOM')) {
+          const dd = await kbLoadDayData(day);
+          kbDomRows(dd, { includeTest: false, day }).forEach(r => { domSlots[r.client] = r.slot ? `${r.slot.start}-${r.slot.end}` : ''; });
+        }
+      } catch (_) {}
+      return { orders: (od && od.orders) || [], prep: kbParsePrepDocs(prepArr), lastmin: lmArr || [], lieux, domSlots };
     }
 
     // Construit la liste des clients avec leur commande classée
     function kbClientMailsClients(day, data) {
       const { orders, prep, lastmin } = data;
+      const domSlots = data.domSlots || {};
       const by = {};
       orders.forEach(o => {
         if (o._test) return;
@@ -21780,7 +21838,8 @@
         const em = String(o.email || '').trim().toLowerCase();
         if (em && /@/.test(em) && !c.emails.includes(em)) c.emails.push(em);
         if (!c.firstname) c.firstname = String(o.firstname || '').trim() || (kbSplitName ? (kbSplitName(o).firstname || '') : '');
-        if (!c.slot && o.slot) c.slot = o.slot;
+        if (site === 'DOM' && domSlots[name] != null) c.slot = domSlots[name]; // V12.16
+        else if (!c.slot && o.slot) c.slot = o.slot;
         ((o.casiersFrais && o.casiersFrais.length) ? o.casiersFrais : (o.casiersSec || [])).forEach(n => { const v = String(n).trim(); if (v && !c.jsonCas.includes(v)) c.jsonCas.push(v); });
         (o.items || []).forEach(it => c.items.push({ product: it.produit || '(produit)', producer: it.producteur || '', qty: it.qty || 1, cat: it.cat || DISPATCH_TYPE[it.dispatchType] || 'frais', type: it.type || it.format || '', pu: Number(it.consumer_price) || 0 })); // V12.05 — pu = prix de vente TTC unitaire (centimes)
       });
@@ -22005,7 +22064,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       list.forEach(c => {
         if (!c.emails.length) { noEmail.push(c.site + ' · ' + c.name); return; }
         const lieu = data.lieux.sites[c.site] || null;
-        const hours = (c.site === 'DOM' && kbSlotParse(c.slot)) || kbLieuHours(data.lieux, c.site, day);
+        const hours = c.site === 'DOM' ? (kbSlotParse(c.slot) || kbDomDayWindow(day)) : kbLieuHours(data.lieux, c.site, day); // V12.16 — DOM : jamais l'horaire du lieu (tout le monde « 9h-12h »)
         const startMs = hours ? new Date(`${day}T${hours.start}:00`).getTime() : null;
         const endMs = hours ? new Date(`${day}T${hours.end}:00`).getTime() : null;
         const realTo = c.emails.join(', ');
@@ -25046,6 +25105,9 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     // V12.01 — bilan casiers (preuve d'apprentissage) : mail à Henry + Master › Réglages › 🧠 Apprentissage casiers
     if (kbCasSelf(day)) kbCasBilanRun(day, user).then(b => { if (b) showToast(`🧠 Casiers : ${b.total.pct} % juste aujourd'hui → ${b.total.pctApres} % avec ce que l'appli vient d'apprendre`); }).catch(() => {});
     // V11.07 — report ancien site lancé TOUT DE SUITE (sans attendre la suite) ; relance auto par les postes ouverts si besoin
+    // V12.16 — Dromy envoyé EN PREMIER (avant Rungis / rajout F&L) : avant, l'envoi arrivait en dernier et ne partait pas si
+    //   l'appli était fermée trop tôt. Filet : KbDromyAutoRun (postes master / prépa) renvoie si la prépa est close sans envoi.
+    kbDromyAuto(day, user, prep.dom && prep.dom.dromyOk).then(lg => { if (lg) showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique'); }).catch(e => showToast('⚠️ Envoi Dromy : ' + e.message));
     if (KB_COHABITATION) kbAncienLaunch(day, user).then(ar => showToast(ar && ar.ok ? `🤖 Ancien site : report lancé${ar.result && ar.result.n ? ` (${ar.result.n} produits)` : ''}` : (ar && ar.pending) ? '🤖 Ancien site : report déjà en cours' : '⚠️ Report ancien site non lancé : ' + (ar && ar.error || '?') + ' — nouvel essai automatique')).catch(e => showToast('⚠️ Report ancien site : ' + e.message));
     if (rungisList && rungisList.length) {
       try {
@@ -25060,17 +25122,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (rj.skipped) showToast('🥬 Rajout F&L Rungis : déjà envoyé pour ce jour');else if (rj.empty) showToast('🥬 Aucun rajout F&L à demander à Rungis' + (rj.todo ? ` (${rj.todo} produit(s) à rapprocher — Henry/Raimbaud prévenus)` : ''));else showToast(rj.ok ? `🥬 Rajout F&L envoyé à Rungis : ${rj.count} produit(s) · ${rj.colis} colis${rj.todo ? ` · ${rj.todo} à rapprocher (Master › F&L)` : ''}` : '⚠️ Rajout F&L Rungis non envoyé : ' + rj.error + ' — Master › Fruits & légumes');
     } catch (e) {
       showToast('⚠️ Rajout F&L Rungis non envoyé : ' + e.message + ' — Master › Fruits & légumes');
-    }
-    try {
-      const cfgD = await storage.getDoc('app_config', 'dromy');
-      if (cfgD && cfgD.enabled && !(prep.dom && prep.dom.dromyOk)) {
-        const lg = await kbSendDromy(day, user, {
-          auto: true
-        });
-        showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — renvoyer depuis Pilotage › Dromy');
-      }
-    } catch (e) {
-      showToast('⚠️ Envoi Dromy : ' + e.message);
     }
     try {
       const cm = await kbStageClientMails(day, user, {
@@ -26967,6 +27018,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [dayOrders, setDayOrders] = React.useState([]);
       const [prepSt, setPrepSt] = React.useState(null);
       const [ndDone, setNdDone] = React.useState({}); // V9.99 (++) — site||n|l||produit → qui
+      const [lmAsk, setLmAsk] = React.useState(null); // V12.16 — 🟣 dernière minute CERTAIN : « est-il arrivé ? » avant ✓ Fait
 
       React.useEffect(() => {
         if (!day) { setDispatchData({}); setManquants([]); setLastmin([]); setRemises([]); setDayOrders([]); setPrepSt(null); setNdDone({}); return; }
@@ -27118,6 +27170,18 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             reason: 'rupture_appro', reasonNote: `Dernière minute pas arrivée (${who})`, lastMinute: false, status: 'rupture', source: 'prepa', uploadedBy: who, uploadedAt: new Date().toISOString() });
           showToast(`❌ ${kbProdName(c.produit)} → rupture (${c.keys.length} client(s))`);
         } catch (e) { showToast('Erreur : ' + e.message); }
+      };
+
+      // V12.16 — « Pas arrivé » depuis la question du ✓ Fait : rupture seulement pour les lieux touchés
+      const pasArriveSites = async (produit, sites) => {
+        const nk = normalizeText(kbProdName(produit));
+        const c = lmCertain.find(x => x.produit === produit) || lmCertain.find(x => normalizeText(kbProdName(x.produit)) === nk);
+        if (!c) { showToast('Produit introuvable dans les commandes → onglet 🚚 Dernière minute › ❌ Pas arrivé'); return; }
+        const inS = (k) => sites.includes(String(k).split('||')[0]);
+        const bySite = {}; for (const st of sites) if (c.bySite[st]) bySite[st] = c.bySite[st];
+        const part = { ...c, keys: c.keys.filter(inS), pks: new Set([...c.pks].filter(inS)), bySite, qty: Object.values(bySite).reduce((t, q) => t + q, 0) };
+        if (!part.keys.length) { showToast('Aucun client à passer en rupture pour ces lieux'); return; }
+        await pasArrive(part);
       };
 
       const sitesLoaded = Object.keys(dispatchData || {});
@@ -27328,13 +27392,22 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       })();
       const ndKey = (site, kind, produit) => site + '||' + kind + '||' + produit;
       const ndDoneCount = Object.entries(ndData.bySite).reduce((t, [site, r]) => t + r.n.filter(p => ndDone[ndKey(site, 'n', p.produit)]).length + r.l.filter(p => ndDone[ndKey(site, 'l', p.produit)]).length, 0);
-      const setNdFait = async (keys, on) => {
+      // V12.16 — lignes 🟣 dernière minute CERTAIN (kind 'l', certain) pas encore faites dans `keys`
+      const lmCertainPending = (keys) => (keys || []).filter(k => {
+        if (ndDone[k]) return false;
+        const seg = String(k).split('||'); if (seg.length < 3 || seg[1] !== 'l') return false;
+        const site = seg[0], produit = seg.slice(2).join('||'), r = ndData.bySite[site];
+        return !!(r && r.l.some(p => p.produit === produit && p.certain));
+      });
+      const setNdFait = async (keys, on, opts) => {
+        // V12.16 — un 🟣 (produit pas là à la prépa) ne se coche plus « fait » sans confirmer qu'il est ARRIVÉ
+        if (on && !(opts && opts.confirmed)) { const pend = lmCertainPending(keys); if (pend.length) { setLmAsk({ keys, pend }); return; } }
         const who = session.name || 'prépa';
         const before = ndDoneCount;
         try {
           for (const k of keys) {
             const id = 'nd|' + encodeURIComponent(k);
-            if (on) await storage.setDoc(`day_${day}_prep`, id, { v: 'done', by: who, at: new Date().toISOString() }, { replace: true });
+            if (on) await storage.setDoc(`day_${day}_prep`, id, { v: 'done', by: who, at: new Date().toISOString(), ...((opts && opts.confirmed) ? { arr: true } : {}) }, { replace: true });
             else await storage.deleteDoc(`day_${day}_prep`, id).catch(() => {});
           }
           const after = before + (on ? keys.filter(k => !ndDone[k]).length : -keys.filter(k => ndDone[k]).length);
@@ -27409,6 +27482,32 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
       return (
         <div className="stack">
+          {lmAsk && (() => {
+            // V12.16 — 🟣 dernière minute CERTAIN : confirmer l'ARRIVÉE avant « ✓ Fait » (incident truite 03-04/12 : coché fait, jamais arrivé, clients facturés)
+            const seg0 = String(lmAsk.pend[0]).split('||'), produit = seg0.slice(2).join('||');
+            const sites = [...new Set(lmAsk.pend.map(k => String(k).split('||')[0]))];
+            const qOf = (st) => { const r = ndData.bySite[st]; const p = r && r.l.find(x => x.produit === produit); return p ? p.qty : 0; };
+            const close = () => setLmAsk(null);
+            const big = { display: 'block', width: '100%', fontSize: 20, fontWeight: 700, padding: '16px 12px', borderRadius: 14, cursor: 'pointer', marginTop: 10 };
+            return (
+              <div className="modal-backdrop" style={{ zIndex: 1000 }} onClick={(e) => { if (e.target === e.currentTarget) close(); }}>
+                <div className="modal" style={{ maxWidth: 460 }}>
+                  <div style={{ fontSize: 15, fontWeight: 700, color: '#7b1fa2' }}>🟣 Dernière minute CERTAIN</div>
+                  <h2 style={{ margin: '4px 0 6px', fontSize: 24, lineHeight: 1.2 }}>{kbProdName(produit)} : est-il ARRIVÉ à PDP ?</h2>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, margin: '8px 0' }}>
+                    {sites.map(st => <span key={st} style={{ fontSize: 20, fontWeight: 700, padding: '4px 12px', borderRadius: 10, border: '3px solid ' + kbSiteColor(st), background: '#fff' }}>{st} × {qOf(st)}</span>)}
+                  </div>
+                  <p style={{ fontSize: 15, margin: '6px 0 4px' }}>Ce produit n'était <strong>pas là</strong> pendant la prépa. Les clients le paient <strong>comme s'il était livré</strong>.</p>
+                  <p style={{ fontSize: 15, margin: 0, fontWeight: 700 }}>Réponds OUI seulement si tu l'as <u>dans les mains</u> et que tu l'as mis pour ces lieux.</p>
+                  <button style={{ ...big, border: '3px solid #2e7d32', background: '#2e7d32', color: '#fff' }}
+                    onClick={() => { const ks = lmAsk.keys; close(); setNdFait(ks, true, { confirmed: true }); }}>✅ OUI, arrivé et mis</button>
+                  <button style={{ ...big, border: '3px solid var(--danger)', background: '#fff', color: 'var(--danger)' }}
+                    onClick={() => { close(); pasArriveSites(produit, sites); }}>❌ NON, pas arrivé → rupture</button>
+                  <button className="btn-ghost" style={{ ...big, fontSize: 16, padding: '10px' }} onClick={close}>Je ne sais pas encore (rien n'est coché)</button>
+                </div>
+              </div>
+            );
+          })()}
           <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:12}}>
             <div>
               <h1 style={{margin:0}}>Manquants &amp; ND</h1>
@@ -42618,6 +42717,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
           const res = parseOrdersJSON(v4Orders, prodById, consById);
           const dayKey = res.dateKey || targetDate;
+          // V12.16 — créneaux DOM : seule la vue Mongo orders-since-2026 les contient (livdomDeliveryRange). Export d'une autre vue
+          //   = aucun client DOM avec créneau → Dromy et mails clients en plage du jour. On prévient avant de charger.
+          {
+            const dom = (res.orders || []).filter(o => String(o.site || '').toUpperCase() === 'DOM' && !o._test);
+            const sans = dom.filter(o => !kbSlotParse(o.slot));
+            if (dom.length && sans.length === dom.length && !window.confirm(`⚠️ CRÉNEAUX DOM ABSENTS\n\n${dom.length} commande(s) à domicile, AUCUNE avec son créneau.\nL'export vient sans doute de la vue orders-since-2023 : il faut exporter depuis la vue « orders-since-2026 » (Compass › kelbongoo-prod).\n\nOK = charger quand même (créneaux = plage du jour)\nAnnuler = refaire l'export`)) { showToast('Chargement annulé : refais l\'export depuis orders-since-2026'); setBusy(false); return; }
+            if (dom.length && sans.length && sans.length < dom.length) showToast(`⚠️ ${sans.length}/${dom.length} client(s) DOM sans créneau dans le fichier → plage du jour (corrigeable : Master › DOM)`);
+          }
           // V9.55 — UUID PayZen → coffre master (payzen_private), jamais dans day_X_orders
           try {
             const rawV4 = typeof v4Orders === 'string' ? JSON.parse(v4Orders) : v4Orders;
@@ -45635,7 +45742,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (pfx === 'rc' && seg.length === 3) return { ...base, type: 'remise', label: '💸 Remise client ' + (d && d.pct ? '−' + d.pct + ' %' : 'retirée') + (d && d.reason ? ' (' + d.reason + ')' : ''), site: seg[0], client: seg[1], produit: seg[2], casier: casOf(seg[0], seg[1]) };
       if (pfx === 'ra' && seg.length === 2) return { ...base, type: 'remise', label: '💸 Remise tout le lieu ' + (d && d.pct ? '−' + d.pct + ' %' : 'retirée') + (d && d.reason ? ' (' + d.reason + ')' : ''), site: seg[0], produit: seg[1] };
       if (pfx === 'lm' && seg.length === 2) return { ...base, type: 'lm', label: '🟣 Dernière minute CERTAIN', site: seg[0], produit: seg[1] };
-      if (pfx === 'nd') { if (d && d.v === 'done') return { ...base, type: 'nd', label: '🥬 ND ✓ fait', site: seg[0], produit: seg[seg.length - 1] }; return { ...base, type: 'nd', label: '🥬 Mis en cagette ND', site: seg[0], produit: seg[seg.length - 1] }; }
+      if (pfx === 'nd') { if (d && d.v === 'done') return { ...base, type: 'nd', label: d.arr ? '🟣 Arrivé ✓ confirmé (ND fait)' : '🥬 ND ✓ fait', site: seg[0], produit: seg[seg.length - 1] }; return { ...base, type: 'nd', label: '🥬 Mis en cagette ND', site: seg[0], produit: seg[seg.length - 1] }; }
       if (pfx === 'nx') return { ...base, type: 'nd', label: '🧺 ND repassé en casier', site: seg[0], produit: seg[seg.length - 1] };
       return { ...base, type: 'autre', label: '• ' + pfx, site: seg[0] || '', produit: seg[seg.length - 1] || '' };
     }
@@ -48651,6 +48758,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
             <KbPdpCrateShortMailer />
             <DlcCorrectionPopup session={effSession} setTab={setTab} />
             <KbAncienAutoRun by={session.name} />
+            <KbDromyAutoRun by={session.name} />
             <KbSupport session={effSession} tab={tab} site="ENTREPOT" />
             <div className="topbar">
               <div className="topbar-title">
@@ -48720,6 +48828,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
           {effSession.role === 'distrib' && !session.isMaster && <KbPdpCrateGate session={effSession} site={currentSite} />}
           <KbSupport session={effSession} tab={tab} site={currentSite} />
           {session.isMaster && <KbAncienAutoRun by={session.name} />}
+          {session.isMaster && <KbDromyAutoRun by={session.name} />}
           {session.isMaster && <KbPdpNotFoundMailer />}
           {session.isMaster && <KbPdpCrateShortMailer />}
           {effSession.isMaster && <KbMasterSidebar tab={tab} setTab={setTab} session={effSession} onLogout={handleLogout} switcher={<MasterViewSwitcher />} />}
