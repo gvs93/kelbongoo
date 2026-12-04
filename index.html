@@ -33904,8 +33904,9 @@ async function kbSendDromy(day, by, opts) {
   const to = String(cfg.to || DROMY_DEFAULT_TO);
   const cartons = rows.reduce((s, r) => s + r.cartons.length, 0);
   const anomalies = rows.filter(r => r.missing.length).map(r => `- ${r.prenom} ${String(r.nom).toUpperCase()} : ${r.missing.join(', ')} manquant(s)` + (r.slot ? '' : ` → livrable ${defS.start.replace(':00', 'h')}-${defS.end.replace(':00', 'h')}`));
-  const subject = `Kelbongoo · Livraisons à domicile du ${formatDateShort(day)} · ${rows.length} clients · ${cartons} cartons`;
-  const body = `Bonjour,\n\nVeuillez trouver en pièce jointe le fichier des livraisons à domicile Kelbongoo du ${kbDateLong(day)} : ${rows.length} client(s), ${cartons} carton(s).\n` + (anomalies.length ? `\nÀ vérifier :\n${anomalies.join('\n')}\n` : '') + `\nBonne journée,\nKelbongoo`;
+  const upd = !!(opts && opts.update);
+  const subject = `${upd ? 'MIS À JOUR — ' : ''}Kelbongoo · Livraisons à domicile du ${formatDateShort(day)} · ${rows.length} clients · ${cartons} cartons`;
+  const body = `Bonjour,\n\n${upd ? 'CE FICHIER REMPLACE LE PRÉCÉDENT (cartons ou clients modifiés).\n\n' : ''}Veuillez trouver en pièce jointe le fichier des livraisons à domicile Kelbongoo du ${kbDateLong(day)} : ${rows.length} client(s), ${cartons} carton(s).\n` + (anomalies.length ? `\nÀ vérifier :\n${anomalies.join('\n')}\n` : '') + `\nBonne journée,\nKelbongoo`;
   let r;
   try {
     r = await stockPost({
@@ -33934,7 +33935,8 @@ async function kbSendDromy(day, by, opts) {
     cartons,
     ok: !!(r && r.ok),
     error: r && r.ok ? '' : String(r && r.error || 'inconnue'),
-    auto: !!(opts && opts.auto)
+    auto: !!(opts && opts.auto),
+    update: upd
   };
   try {
     await storage.setDoc(`day_${day}_prep`, 'dromy', {
@@ -33944,15 +33946,23 @@ async function kbSendDromy(day, by, opts) {
   } catch (_) {}
   return log;
 }
-async function kbDromyAuto(day, by, alreadyOk) {
-  if (alreadyOk) return null;
-  const cfg = await storage.getDoc('app_config', 'dromy').catch(() => null);
-  if (!cfg || !cfg.enabled) return null;
+async function kbDromyAuto(day, by, opts) {
+  const onClose = !!(opts && opts.onClose);
   const d = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
-  if (d && d.sent && (d.sent.ok || d.sent.skipped)) return null;
-  if ((d && d.tries) >= 5) return null;
+  let update = false;
+  if (d && d.sent && (d.sent.ok || d.sent.skipped)) {
+    if (!onClose) return null;
+    const rows = kbDomRows(await kbLoadDayData(day), {
+      includeTest: false,
+      day
+    });
+    const cartons = rows.reduce((t, r) => t + r.cartons.length, 0);
+    if (!rows.length && d.sent.skipped) return null;
+    if (d.sent.ok && rows.length === d.sent.count && cartons === d.sent.cartons) return null;
+    update = !!d.sent.ok;
+  } else if (!onClose && (d && d.tries) >= 5) return null;
   const now = Date.now();
-  if (d && d.lockAt && now - Date.parse(d.lockAt) < 3 * 60000) return null;
+  if (d && d.lockAt && now - Date.parse(d.lockAt) < 3 * 60000 && !(d.sent && d.sent.ok && update)) return null;
   const lockAt = new Date(now).toISOString();
   await storage.setDoc(`day_${day}_prep`, 'dromy', {
     lockAt,
@@ -33960,10 +33970,12 @@ async function kbDromyAuto(day, by, alreadyOk) {
   });
   await new Promise(r => setTimeout(r, 1500));
   const d2 = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
-  if (!d2 || d2.lockAt !== lockAt || d2.sent && d2.sent.ok) return null;
+  if (!d2 || d2.lockAt !== lockAt) return null;
+  if (!update && d2.sent && d2.sent.ok) return null;
   return kbSendDromy(day, by, {
     auto: true,
-    tries: d2 && d2.tries || 0
+    tries: onClose ? 0 : d2 && d2.tries || 0,
+    update
   });
 }
 function KbDromyAutoRun({
@@ -33983,7 +33995,7 @@ function KbDromyAutoRun({
           if (!m || !(m.closed || m.domClosed)) continue;
           const at = Date.parse(m.closedAt || m.domClosedAt || '') || 0;
           if (at && Date.now() - at < 3 * 60000) continue;
-          await kbDromyAuto(d, (by || 'auto') + ' (auto)', !!m.domDromyOk);
+          await kbDromyAuto(d, (by || 'auto') + ' (auto)');
         }
       } catch (_) {} finally {
         busy = false;
@@ -35541,11 +35553,11 @@ function PrintLabelsPage({
       fontSize: 12,
       color: 'var(--ink-mute)'
     }
-  }, "Envoi automatique \xE0 la cl\xF4ture : ", React.createElement("b", {
+  }, "Envoi automatique : ", React.createElement("b", {
     style: {
-      color: cfg.enabled ? '#2e7d32' : 'var(--ink-mute)'
+      color: '#2e7d32'
     }
-  }, cfg.enabled ? 'ACTIVÉ' : 'désactivé'), " (Pilotage \u203A Dromy)", sent && React.createElement("span", null, " \xB7 Dernier envoi : ", sent.ok ? '✅' : '❌', " ", new Date(sent.at).toLocaleString('fr-FR', {
+  }, "toujours \xE0 la cl\xF4ture de la pr\xE9pa ou du DOM"), sent && React.createElement("span", null, " \xB7 Dernier envoi : ", sent.ok ? '✅' : '❌', " ", new Date(sent.at).toLocaleString('fr-FR', {
     dateStyle: 'short',
     timeStyle: 'short'
   }), " par ", sent.by, sent.auto ? ' (auto)' : '', sent.ok ? ` · ${sent.count} clients` : ` · ${sent.error}`)), !data.loading && chk.ok && rows.length === 0 && React.createElement("div", {
@@ -35772,7 +35784,7 @@ function DromyPilotagePage({
   }, React.createElement("div", {
     className: "card",
     style: {
-      borderLeft: '4px solid ' + (cfg.enabled ? '#2e7d32' : 'var(--ink-mute)')
+      borderLeft: '4px solid #2e7d32'
     }
   }, React.createElement("h3", {
     style: {
@@ -35784,26 +35796,13 @@ function DromyPilotagePage({
       color: 'var(--ink-mute)',
       marginTop: 0
     }
-  }, "\xC0 la cl\xF4ture de la pr\xE9pa, le fichier CSV des livraisons \xE0 domicile (format Dromy) part automatiquement par mail. \xC0 activer quand on passe \xE0 100 % sur l'appli."), React.createElement("label", {
+  }, "Le fichier CSV des livraisons \xE0 domicile (format Dromy, avec le nombre de cartons) part ", React.createElement("b", null, "toujours"), " par mail \xE0 la cl\xF4ture de la pr\xE9pa ou \xE0 la cl\xF4ture du DOM seul. DOM rouvert puis recl\xF4tur\xE9 avec des cartons chang\xE9s \u2192 fichier \xAB MIS \xC0 JOUR \xBB. Si rien n'est parti, un poste Master / Pr\xE9pa ouvert renvoie tout seul."), React.createElement("div", {
     style: {
-      display: 'flex',
-      gap: 10,
-      alignItems: 'center',
       fontSize: 16,
-      fontWeight: 700
+      fontWeight: 700,
+      color: '#2e7d32'
     }
-  }, React.createElement("input", {
-    type: "checkbox",
-    checked: !!cfg.enabled,
-    disabled: saving,
-    onChange: e => save({
-      enabled: e.target.checked
-    }),
-    style: {
-      width: 26,
-      height: 26
-    }
-  }), cfg.enabled ? '✅ Envoi automatique ACTIVÉ' : 'Activer l\'envoi mail Dromy'), React.createElement("div", {
+  }, "\u2705 Envoi automatique : toujours \xE0 la cl\xF4ture"), React.createElement("div", {
     style: {
       marginTop: 12,
       fontSize: 13
@@ -48476,8 +48475,10 @@ function PrepaDuJourPage({
     if (kbCasSelf(day)) kbCasBilanRun(day, user).then(b => {
       if (b) showToast(`🧠 Casiers : ${b.total.pct} % juste aujourd'hui → ${b.total.pctApres} % avec ce que l'appli vient d'apprendre`);
     }).catch(() => {});
-    kbDromyAuto(day, user, prep.dom && prep.dom.dromyOk).then(lg => {
-      if (lg) showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique');
+    kbDromyAuto(day, user, {
+      onClose: true
+    }).then(lg => {
+      if (lg) showToast(lg.ok ? `✉️ Fichier Dromy ${lg.update ? 'MIS À JOUR ' : ''}envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique');
     }).catch(e => showToast('⚠️ Envoi Dromy : ' + e.message));
     if (KB_COHABITATION) kbAncienLaunch(day, user).then(ar => showToast(ar && ar.ok ? `🤖 Ancien site : report lancé${ar.result && ar.result.n ? ` (${ar.result.n} produits)` : ''}` : ar && ar.pending ? '🤖 Ancien site : report déjà en cours' : '⚠️ Report ancien site non lancé : ' + (ar && ar.error || '?') + ' — nouvel essai automatique')).catch(e => showToast('⚠️ Report ancien site : ' + e.message));
     if (rungisList && rungisList.length) {
@@ -48523,7 +48524,7 @@ function PrepaDuJourPage({
       showToast(`Termine d'abord toutes les références DOM (${domProg.done}/${domProg.total})`);
       return;
     }
-    if (!confirm('Clôturer UNIQUEMENT la livraison à domicile (DOM) ?\n\n→ étiquettes cartons à imprimer tout de suite\n→ fichier Dromy envoyé (si activé)\n\nLes autres lieux continuent normalement.')) return;
+    if (!confirm('Clôturer UNIQUEMENT la livraison à domicile (DOM) ?\n\n→ étiquettes cartons à imprimer tout de suite\n→ fichier Dromy envoyé (nombre de cartons)\n\nLes autres lieux continuent normalement.')) return;
     try {
       await storage.setDoc(`day_${day}_prep`, 'meta', {
         domClosed: true,
@@ -48533,20 +48534,17 @@ function PrepaDuJourPage({
       showToast('🏠 DOM clôturé — imprime les étiquettes');
       setDomSheet(true);
       try {
-        const cfgD = await storage.getDoc('app_config', 'dromy');
-        if (cfgD && cfgD.enabled) {
-          const lg = await kbSendDromy(day, user, {
-            auto: true
-          });
-          if (lg.ok) {
-            try {
-              await storage.setDoc(`day_${day}_prep`, 'meta', {
-                domDromyOk: true
-              });
-            } catch (_) {}
-          }
-          showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — renvoyer depuis Pilotage › Dromy');
+        const lg = await kbDromyAuto(day, user, {
+          onClose: true
+        });
+        if (lg && lg.ok) {
+          try {
+            await storage.setDoc(`day_${day}_prep`, 'meta', {
+              domDromyOk: true
+            });
+          } catch (_) {}
         }
+        if (lg) showToast(lg.ok ? `✉️ Fichier Dromy ${lg.update ? 'MIS À JOUR ' : ''}envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique');
       } catch (e) {
         showToast('⚠️ Envoi Dromy : ' + e.message);
       }

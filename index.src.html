@@ -828,6 +828,8 @@
     const APP_VERSION = 'V12.16';
     // V12.16 (+) — DROMY : fichier envoyé en premier à la clôture (avant Rungis / F&L) + filet KbDromyAutoRun sur les postes master / prépa
     //   (prépa ou DOM clôturé depuis 3 min, pas envoyé → envoi ; verrou 3 min entre postes ; 5 essais max).
+    //   Dromy (21:30, demande Henry) : envoi TOUJOURS à la clôture prépa ou DOM (plus d'interrupteur Pilotage), fichier
+    //   « MIS À JOUR » si DOM reclôturé avec cartons / clients changés.
     //   CRÉNEAUX DOM : les mails clients prenaient l'horaire du LIEU DOM quand le client n'avait pas de créneau (→ tout le monde
     //   « 9h-12h ») ; maintenant même créneau que le fichier Dromy (commande, fichier clients, corrigé au Master), sinon plage du jour.
     //   Chargement : alerte si AUCUNE commande DOM n'a de créneau (export à faire depuis la vue orders-since-2026).
@@ -18016,33 +18018,43 @@
       const to = String(cfg.to || DROMY_DEFAULT_TO);
       const cartons = rows.reduce((s, r) => s + r.cartons.length, 0);
       const anomalies = rows.filter(r => r.missing.length).map(r => `- ${r.prenom} ${String(r.nom).toUpperCase()} : ${r.missing.join(', ')} manquant(s)` + (r.slot ? '' : ` → livrable ${defS.start.replace(':00', 'h')}-${defS.end.replace(':00', 'h')}`));
-      const subject = `Kelbongoo · Livraisons à domicile du ${formatDateShort(day)} · ${rows.length} clients · ${cartons} cartons`;
-      const body = `Bonjour,\n\nVeuillez trouver en pièce jointe le fichier des livraisons à domicile Kelbongoo du ${kbDateLong(day)} : ${rows.length} client(s), ${cartons} carton(s).\n` +
+      const upd = !!(opts && opts.update); // V12.16 — DOM rouvert puis reclôturé : fichier corrigé
+      const subject = `${upd ? 'MIS À JOUR — ' : ''}Kelbongoo · Livraisons à domicile du ${formatDateShort(day)} · ${rows.length} clients · ${cartons} cartons`;
+      const body = `Bonjour,\n\n${upd ? 'CE FICHIER REMPLACE LE PRÉCÉDENT (cartons ou clients modifiés).\n\n' : ''}Veuillez trouver en pièce jointe le fichier des livraisons à domicile Kelbongoo du ${kbDateLong(day)} : ${rows.length} client(s), ${cartons} carton(s).\n` +
         (anomalies.length ? `\nÀ vérifier :\n${anomalies.join('\n')}\n` : '') + `\nBonne journée,\nKelbongoo`;
       let r;
       try { r = await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to, subject, body, attachment: { dataB64: b64, mimeType: 'text/csv', name: kbDromyFileName(day) } }); }
       catch (e) { r = { ok: false, error: e.message }; }
-      const log = { at: new Date().toISOString(), by: by || '—', to, count: rows.length, cartons, ok: !!(r && r.ok), error: (r && r.ok) ? '' : String((r && r.error) || 'inconnue'), auto: !!(opts && opts.auto) };
+      const log = { at: new Date().toISOString(), by: by || '—', to, count: rows.length, cartons, ok: !!(r && r.ok), error: (r && r.ok) ? '' : String((r && r.error) || 'inconnue'), auto: !!(opts && opts.auto), update: upd };
       try { await storage.setDoc(`day_${day}_prep`, 'dromy', { sent: log, tries: ((opts && opts.tries) || 0) + 1 }); } catch (_) {}
       return log;
     }
-    // V12.16 — envoi AUTOMATIQUE Dromy (clôture prépa ou filet) : activé dans Pilotage › Dromy, une seule fois par jour,
-    //   verrou 3 min entre postes (pas de double envoi), 5 essais max (ensuite : alerte « Fichier Dromy pas envoyé » du Master).
-    async function kbDromyAuto(day, by, alreadyOk) {
-      if (alreadyOk) return null;
-      const cfg = await storage.getDoc('app_config', 'dromy').catch(() => null);
-      if (!cfg || !cfg.enabled) return null;
+    // V12.16 — envoi AUTOMATIQUE Dromy, TOUJOURS (plus d'interrupteur, demande Henry 04/12 : Dromy doit connaître le nombre
+    //   de cartons) : à la clôture de la prépa OU du DOM seul, et filet sur les postes ouverts si rien n'est parti.
+    //   Verrou 3 min entre postes (pas de double envoi). À une clôture (onClose) : si un fichier est déjà parti mais que
+    //   clients / cartons ont changé (DOM rouvert puis reclôturé), nouveau fichier « MIS À JOUR — remplace le précédent ».
+    //   Filet : 5 essais max, jamais de renvoi d'un fichier déjà parti.
+    async function kbDromyAuto(day, by, opts) {
+      const onClose = !!(opts && opts.onClose);
       const d = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
-      if (d && d.sent && (d.sent.ok || d.sent.skipped)) return null;
-      if ((d && d.tries) >= 5) return null;
+      let update = false;
+      if (d && d.sent && (d.sent.ok || d.sent.skipped)) {
+        if (!onClose) return null;
+        const rows = kbDomRows(await kbLoadDayData(day), { includeTest: false, day });
+        const cartons = rows.reduce((t, r) => t + r.cartons.length, 0);
+        if (!rows.length && d.sent.skipped) return null;
+        if (d.sent.ok && rows.length === d.sent.count && cartons === d.sent.cartons) return null;
+        update = !!d.sent.ok;
+      } else if (!onClose && (d && d.tries) >= 5) return null;
       const now = Date.now();
-      if (d && d.lockAt && now - Date.parse(d.lockAt) < 3 * 60000) return null;
+      if (d && d.lockAt && now - Date.parse(d.lockAt) < 3 * 60000 && !(d.sent && d.sent.ok && update)) return null;
       const lockAt = new Date(now).toISOString();
       await storage.setDoc(`day_${day}_prep`, 'dromy', { lockAt, lockBy: by || '—' });
       await new Promise(r => setTimeout(r, 1500));
       const d2 = await storage.getDoc(`day_${day}_prep`, 'dromy').catch(() => null);
-      if (!d2 || d2.lockAt !== lockAt || (d2.sent && d2.sent.ok)) return null; // un autre poste a pris la main
-      return kbSendDromy(day, by, { auto: true, tries: (d2 && d2.tries) || 0 });
+      if (!d2 || d2.lockAt !== lockAt) return null; // un autre poste a pris la main
+      if (!update && d2.sent && d2.sent.ok) return null;
+      return kbSendDromy(day, by, { auto: true, tries: onClose ? 0 : ((d2 && d2.tries) || 0), update });
     }
     // Monté sur les postes master et prépa : prépa (ou DOM) clôturée depuis plus de 3 min et fichier Dromy pas parti → envoi.
     function KbDromyAutoRun({ by }) {
@@ -18058,7 +18070,7 @@
               if (!m || !(m.closed || m.domClosed)) continue;
               const at = Date.parse(m.closedAt || m.domClosedAt || '') || 0;
               if (at && Date.now() - at < 3 * 60000) continue; // laisse la clôture envoyer elle-même
-              await kbDromyAuto(d, (by || 'auto') + ' (auto)', !!m.domDromyOk);
+              await kbDromyAuto(d, (by || 'auto') + ' (auto)');
             }
           } catch (_) {} finally { busy = false; }
         };
@@ -18602,7 +18614,7 @@
             {session.isMaster && <button className="btn-secondary" style={{ flex: '1 1 160px', color: '#2c4a8c', borderColor: '#b9c7e6' }} disabled={!ready || sending} onClick={send}>{sending ? 'Envoi…' : '✉️ Envoyer à Dromy'}</button>}
           </div>
           <div style={{ fontSize: 12, color: 'var(--ink-mute)' }}>
-            Envoi automatique à la clôture : <b style={{ color: cfg.enabled ? '#2e7d32' : 'var(--ink-mute)' }}>{cfg.enabled ? 'ACTIVÉ' : 'désactivé'}</b> (Pilotage › Dromy)
+            Envoi automatique : <b style={{ color: '#2e7d32' }}>toujours à la clôture de la prépa ou du DOM</b>
             {sent && <span> · Dernier envoi : {sent.ok ? '✅' : '❌'} {new Date(sent.at).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })} par {sent.by}{sent.auto ? ' (auto)' : ''}{sent.ok ? ` · ${sent.count} clients` : ` · ${sent.error}`}</span>}
           </div>
           {!data.loading && chk.ok && rows.length === 0 && <div className="card"><p style={{ margin: 0, fontSize: 13, color: 'var(--ink-mute)' }}>Aucune livraison à domicile pour cette distribution.</p></div>}
@@ -18665,13 +18677,10 @@
       };
       return (
         <div className="stack">
-          <div className="card" style={{ borderLeft: '4px solid ' + (cfg.enabled ? '#2e7d32' : 'var(--ink-mute)') }}>
+          <div className="card" style={{ borderLeft: '4px solid #2e7d32' }}>
             <h3 style={{ marginTop: 0 }}>🚚 Envoi mail Dromy</h3>
-            <p style={{ fontSize: 12, color: 'var(--ink-mute)', marginTop: 0 }}>À la clôture de la prépa, le fichier CSV des livraisons à domicile (format Dromy) part automatiquement par mail. À activer quand on passe à 100 % sur l'appli.</p>
-            <label style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 16, fontWeight: 700 }}>
-              <input type="checkbox" checked={!!cfg.enabled} disabled={saving} onChange={e => save({ enabled: e.target.checked })} style={{ width: 26, height: 26 }} />
-              {cfg.enabled ? '✅ Envoi automatique ACTIVÉ' : 'Activer l\'envoi mail Dromy'}
-            </label>
+            <p style={{ fontSize: 12, color: 'var(--ink-mute)', marginTop: 0 }}>Le fichier CSV des livraisons à domicile (format Dromy, avec le nombre de cartons) part <b>toujours</b> par mail à la clôture de la prépa ou à la clôture du DOM seul. DOM rouvert puis reclôturé avec des cartons changés → fichier « MIS À JOUR ». Si rien n'est parti, un poste Master / Prépa ouvert renvoie tout seul.</p>
+            <div style={{ fontSize: 16, fontWeight: 700, color: '#2e7d32' }}>✅ Envoi automatique : toujours à la clôture</div>
             <div style={{ marginTop: 12, fontSize: 13 }}>
               <div style={{ fontWeight: 600 }}>Destinataires</div>
               <input value={cfg.to} onChange={e => setCfg({ ...cfg, to: e.target.value })} style={{ width: '100%', fontSize: 13 }} />
@@ -25107,7 +25116,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     // V11.07 — report ancien site lancé TOUT DE SUITE (sans attendre la suite) ; relance auto par les postes ouverts si besoin
     // V12.16 — Dromy envoyé EN PREMIER (avant Rungis / rajout F&L) : avant, l'envoi arrivait en dernier et ne partait pas si
     //   l'appli était fermée trop tôt. Filet : KbDromyAutoRun (postes master / prépa) renvoie si la prépa est close sans envoi.
-    kbDromyAuto(day, user, prep.dom && prep.dom.dromyOk).then(lg => { if (lg) showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique'); }).catch(e => showToast('⚠️ Envoi Dromy : ' + e.message));
+    kbDromyAuto(day, user, { onClose: true }).then(lg => { if (lg) showToast(lg.ok ? `✉️ Fichier Dromy ${lg.update ? 'MIS À JOUR ' : ''}envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique'); }).catch(e => showToast('⚠️ Envoi Dromy : ' + e.message));
     if (KB_COHABITATION) kbAncienLaunch(day, user).then(ar => showToast(ar && ar.ok ? `🤖 Ancien site : report lancé${ar.result && ar.result.n ? ` (${ar.result.n} produits)` : ''}` : (ar && ar.pending) ? '🤖 Ancien site : report déjà en cours' : '⚠️ Report ancien site non lancé : ' + (ar && ar.error || '?') + ' — nouvel essai automatique')).catch(e => showToast('⚠️ Report ancien site : ' + e.message));
     if (rungisList && rungisList.length) {
       try {
@@ -25153,7 +25162,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       showToast(`Termine d'abord toutes les références DOM (${domProg.done}/${domProg.total})`);
       return;
     }
-    if (!confirm('Clôturer UNIQUEMENT la livraison à domicile (DOM) ?\n\n→ étiquettes cartons à imprimer tout de suite\n→ fichier Dromy envoyé (si activé)\n\nLes autres lieux continuent normalement.')) return;
+    if (!confirm('Clôturer UNIQUEMENT la livraison à domicile (DOM) ?\n\n→ étiquettes cartons à imprimer tout de suite\n→ fichier Dromy envoyé (nombre de cartons)\n\nLes autres lieux continuent normalement.')) return;
     try {
       await storage.setDoc(`day_${day}_prep`, 'meta', {
         domClosed: true,
@@ -25162,21 +25171,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       });
       showToast('🏠 DOM clôturé — imprime les étiquettes');
       setDomSheet(true);
+      // V12.16 — fichier Dromy TOUJOURS envoyé à la clôture du DOM (nombre de cartons), mis à jour si DOM reclôturé
       try {
-        const cfgD = await storage.getDoc('app_config', 'dromy');
-        if (cfgD && cfgD.enabled) {
-          const lg = await kbSendDromy(day, user, {
-            auto: true
-          });
-          if (lg.ok) {
-            try {
-              await storage.setDoc(`day_${day}_prep`, 'meta', {
-                domDromyOk: true
-              });
-            } catch (_) {}
-          }
-          showToast(lg.ok ? `✉️ Fichier Dromy envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — renvoyer depuis Pilotage › Dromy');
-        }
+        const lg = await kbDromyAuto(day, user, { onClose: true });
+        if (lg && lg.ok) { try { await storage.setDoc(`day_${day}_prep`, 'meta', { domDromyOk: true }); } catch (_) {} }
+        if (lg) showToast(lg.ok ? `✉️ Fichier Dromy ${lg.update ? 'MIS À JOUR ' : ''}envoyé (${lg.count} clients, ${lg.cartons} cartons)` : lg.skipped ? 'Pas de livraison à domicile : rien envoyé à Dromy' : '⚠️ Envoi Dromy échoué : ' + lg.error + ' — nouvel essai automatique');
       } catch (e) {
         showToast('⚠️ Envoi Dromy : ' + e.message);
       }
