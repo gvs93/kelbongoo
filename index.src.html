@@ -825,7 +825,14 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.16';
+    const APP_VERSION = 'V12.17';
+    // V12.17 — SÉCURITÉ : PDF.js 3.11 (CVE-2024-4367, code JS exécuté par un PDF piégé) → isEvalSupported: false sur les 3 lectures PDF
+    // V12.17 — 🧾 Factures Dromy lisibles SANS ouvrir les fichiers (demande Henry 07/12, FA-202611-1902 : écart 17,50 €
+    //   = ligne « Autres · Retard Navette 30 min le 06/11 » du PDF, absente de l'Excel). Le PDF est lu LIGNE PAR LIGNE
+    //   (code, description, qté × PU = total) ; toute ligne du PDF qui n'est pas dans l'Excel devient une ligne « À vérifier »
+    //   (👍 Accepter / Contester). Récap Dromy de l'Excel (tarif × nombre) comparé aux lignes lues, notes de Dromy en marge
+    //   de l'Excel affichées, lignes Excel sans date ou hors période comptées et montrées (avant : ignorées en silence).
+    //   Encadré « D'où vient l'écart ? » qui explique l'écart en une phrase. Factures déjà enregistrées : 🔄 Recalculer.
     // V12.16 (+) — DROMY : fichier envoyé en premier à la clôture (avant Rungis / F&L) + filet KbDromyAutoRun sur les postes master / prépa
     //   (prépa ou DOM clôturé depuis 3 min, pas envoyé → envoi ; verrou 3 min entre postes ; 5 essais max).
     //   Dromy (21:30, demande Henry) : envoi TOUJOURS à la clôture prépa ou DOM (plus d'interrupteur Pilotage), fichier
@@ -3868,7 +3875,7 @@
     // Lit un PDF (ArrayBuffer) et renvoie, page par page, des "lignes" de mots
     // regroupés par position verticale (baseline), chaque mot ayant {text, x}.
     async function pdfToRows(arrayBuffer) {
-      const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer, isEvalSupported: false }).promise;
       const pages = [];
       for (let p = 1; p <= pdf.numPages; p++) {
         const page = await pdf.getPage(p);
@@ -16390,7 +16397,7 @@
       return { ok:true, t, day:d, noDate: !m };
     }
     async function kbPdfWords(arrayBuffer){
-      const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer, isEvalSupported: false }).promise;
       const pages = [];
       for(let p=1;p<=pdf.numPages;p++){
         const page = await pdf.getPage(p);
@@ -18787,8 +18794,13 @@
         const r = A[i] || [];
         if (!r.slice(0, lastCol).some(v => v != null && String(v).trim() !== '')) continue;
         const ref = C.ref >= 0 && r[C.ref] != null ? String(r[C.ref]).trim() : '';
-        const adr = C.adr >= 0 && r[C.adr] != null ? String(r[C.adr]).trim() : '';
-        if (!ref && !adr) continue;
+        let adr = C.adr >= 0 && r[C.adr] != null ? String(r[C.adr]).trim() : '';
+        if (!ref && !adr) {
+          // V12.17 — ligne avec un tarif mais sans référence ni adresse (ex. « Retard navette » saisi ailleurs) : gardée, libellé = 1er texte
+          const tv = kbNum(C.tarif >= 0 ? r[C.tarif] : null);
+          if (tv == null || tv === 0) continue;
+          adr = r.slice(0, lastCol).map(v => (v == null || typeof v !== 'string') ? '' : v.trim()).find(v => /[a-z]/i.test(v) && !/^#N\/A/.test(v)) || 'Ligne sans libellé';
+        }
         const d1 = kbXlDay(C.deb >= 0 ? r[C.deb] : null), d2 = kbXlDay(C.fin >= 0 ? r[C.fin] : null);
         const day = (d1 && d1.day) || (d2 && d2.day) || '';
         const hms = [d1 && d1.hm, d2 && d2.hm].filter(x => x && x !== '00:00').sort();
@@ -18806,13 +18818,48 @@
           qty: qty == null ? 1 : qty, tarif, ok });
       }
       if (!lines.length) throw new Error('Aucune ligne trouvée dans l\'Excel Dromy');
+      // V12.17 — récap de Dromy (colonnes à droite : tarif · nombre · montant · « Total ») + notes en marge
+      try { const x = kbDromyXlsxExtras(A, h, lastCol); lines.recap = x.recap; lines.notes = x.notes; } catch (e) { console.warn('recap Dromy', e); }
       return lines;
+    }
+    // V12.17 — lit le tableau récapitulatif que Dromy met à droite du détail (sert à faire le total du PDF)
+    //   et les notes écrites en marge (ex. « Retard navette : 30 min le 06/11 »). Rien n'est deviné : seulement des nombres
+    //   alignés (tarif, nombre, montant = tarif × nombre) au-dessus d'une cellule « Total ».
+    function kbDromyXlsxExtras(A, h, lastCol) {
+      const rows = A.slice(0, Math.min(A.length, 80));
+      let tr = -1, tc = -1;
+      for (let i = 0; i < rows.length && tr < 0; i++) {
+        const r = rows[i] || [];
+        for (let c = lastCol; c < r.length; c++) if (typeof r[c] === 'string' && normalizeText(r[c]).trim() === 'total' && typeof r[c + 1] === 'number' && typeof r[c + 2] === 'number') { tr = i; tc = c; break; }
+      }
+      const recap = [];
+      let total = null;
+      if (tr >= 0) {
+        total = { n: rows[tr][tc + 1], tot: kbR2(rows[tr][tc + 2]) };
+        for (let i = tr - 1; i >= 0; i--) {
+          const r = rows[i] || [];
+          const pz = r[tc], n = r[tc + 1], tot = r[tc + 2];
+          if (typeof n !== 'number' || typeof tot !== 'number') break;
+          if (typeof pz === 'number') recap.unshift({ p: kbR2(pz), n, tot: kbR2(tot) });
+          else if (pz == null && n === 0 && tot === 0) continue; // ligne vide du récap
+          else break;
+        }
+      }
+      const notes = [];
+      const skip = new Set(['zone', 'nb sacs', 'concatener', 'tarif', 'total']);
+      rows.forEach((r, i) => (r || []).forEach((v, c) => {
+        if (c < lastCol || typeof v !== 'string') return;
+        const t = v.trim();
+        if (t.length < 8 || !/\s/.test(t) || !/[a-z]/i.test(t) || skip.has(normalizeText(t).trim()) || /^#N\/A/.test(t)) return;
+        if (!notes.includes(t)) notes.push(t.slice(0, 200));
+      }));
+      return { recap: recap.length ? { rows: recap, total } : null, notes: notes.slice(0, 10) };
     }
 
     // --- Lecture de la facture PDF Dromy ---
     async function kbDromyParsePdf(buf) {
       if (!window.pdfjsLib) throw new Error('PDF.js non chargé : recharge la page');
-      const pdf = await window.pdfjsLib.getDocument({ data: buf }).promise;
+      const pdf = await window.pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
       let txt = '';
       for (let p = 1; p <= pdf.numPages; p++) { const pg = await pdf.getPage(p); const c = await pg.getTextContent(); txt += ' ' + c.items.map(i => i.str).join(' '); }
       txt = txt.replace(/[  ]/g, ' ').replace(/\s+/g, ' ');
@@ -18826,8 +18873,28 @@
       const pm = txt.match(/du\s+(\d{1,2})\s+au\s+(\d{1,2})\s+([A-Za-zéûÉÛ]+)\s+(\d{4})/i);
       if (pm) { const mi = KB_MOIS.findIndex(x => normalizeText(x) === normalizeText(pm[3])); if (mi >= 0) { const ym = `${pm[4]}-${String(mi + 1).padStart(2, '0')}`; du = `${ym}-${pm[1].padStart(2, '0')}`; au = `${ym}-${pm[2].padStart(2, '0')}`; } }
       const objet = (txt.match(/Objet\s*:\s*(.+?)\s+Nom \/ Code/) || [])[1] || '';
-      return { num, date: dm ? `${dm[3]}-${dm[2]}-${dm[1]}` : '', ht, tva, ttc, du, au, objet: objet.trim() };
+      return { num, date: dm ? `${dm[3]}-${dm[2]}-${dm[1]}` : '', ht, tva, ttc, du, au, objet: objet.trim(), lines: kbDromyPdfLines(txt) };
     }
+    // V12.17 — lignes de la facture PDF (Nom / Code · Description · Qté · PU HT · TVA · Total HT). Une ligne n'est gardée
+    //   que si qté × PU = total (à 1 centime) : jamais de montant deviné.
+    function kbDromyPdfLines(txt) {
+      const a = txt.search(/Total HT/i), b = txt.search(/Type de vente|R[ée]capitulatif de l/i);
+      if (a < 0) return [];
+      let blk = txt.slice(a + 8, b > a ? b : undefined).replace(/\s*:\s*$/, ' ');
+      const M = '(\\d{1,3}(?:\\s\\d{3})*,\\d{2})';
+      const re = new RegExp('(\\S.*?)\\s+(\\d+,\\d{2})\\s+' + M + '\\s+(?:forfaitaire\\s+)?(\\d+,\\d{2})\\s*%\\s+(?:\\(' + M + '\\)\\s+)?' + M + '(?:\\s+forfaitaire)?(?:\\s+\\(' + M + '\\))?(?=\\s|$)', 'g');
+      const out = []; let m;
+      while ((m = re.exec(blk))) {
+        const qty = kbNum(m[2]), pu = kbNum(m[3].replace(/\s/g, '')), tot = kbNum(m[6].replace(/\s/g, ''));
+        if (qty == null || pu == null || tot == null || Math.abs(kbR2(qty * pu) - tot) > 0.01) continue;
+        const words = m[1].trim().split(' ');
+        const code = words.length > 1 ? words[0] : '';
+        out.push({ code, desc: (code ? words.slice(1) : words).join(' ').slice(0, 160), qty, pu, tva: kbNum(m[4]), total: kbR2(tot) });
+      }
+      return out.slice(0, 30);
+    }
+    // Ligne principale du PDF = le forfait « Livraisons du … au … » (= détail de l'Excel)
+    function kbDromyPdfIsMain(l) { return /^livraison/i.test(l.code || '') || /livraisons du/i.test(l.desc || ''); }
 
     // --- Rapprochement Dromy ↔ appli (cartons de la prépa) ---
     function kbMatchName(dName, pool) {
@@ -18844,7 +18911,7 @@
       }
       return best;
     }
-    async function kbDromyControl(xl, du, au, T, onStep) {
+    async function kbDromyControl(xl, du, au, T, onStep, opts) {
       const inP = (d) => d && d >= du && d <= au;
       const days = new Set(xl.filter(l => l.type === 'client' && inP(l.day)).map(l => l.day));
       for (let d = du; d <= au; d = kbDayAdd(d, 1)) if ((T.livDays || []).includes(kbWd(d)) || (T.hubDays || []).includes(kbWd(d))) days.add(d);
@@ -18912,6 +18979,38 @@
         flags: [{ k: 'horscontrat', t: l.type === 'attente' ? `Attente navette : hors contrat, à justifier (réf. ${kbEuro(T.attente)}/h)` : 'Ligne hors contrat, à justifier' }], ecart: kbR2(l.tarif || 0) }));
       const outP = xl.filter(l => l.day && !inP(l.day));
       if (outP.length) out.horsPeriode = outP.length;
+      // V12.17 — lignes de l'Excel sans date ou hors période : Dromy les compte dans son total → on les montre (avant : ignorées)
+      const others = (opts && opts.others) || [];
+      xl.filter(l => (l.tarif || 0) !== 0 && (!l.day || !inP(l.day))).forEach(l => {
+        const o = l.day ? others.find(x => x && x.du && x.au && l.day >= x.du && l.day <= x.au) : null;
+        if (l.tarif < 0) { // avoir de Dromy (ex. « Avoir concernant attente » −35 €) : en notre faveur, juste signalé
+          out.extras.push({ key: `xl|${l.day || 'sansdate'}|${l.i}`, type: 'avoir', day: l.day || du, label: l.name || l.adr || 'Avoir', qD: l.qty, pD: l.tarif, pT: l.tarif,
+            flags: [{ k: 'avoir', t: `Avoir de Dromy dans l'Excel : ${kbEuro(l.tarif)} (en notre faveur)` }], ecart: 0 });
+          return;
+        }
+        out.extras.push({ key: `xl|${l.day || 'sansdate'}|${l.i}`, type: l.day ? 'horsper' : 'sansdate', day: l.day || du, label: l.name || l.adr || 'Ligne Excel', qD: l.qty, pD: l.tarif, pT: 0,
+          flags: [{ k: 'horscontrat', t: !l.day ? 'Ligne de l\'Excel sans date : à justifier' : `Livraison du ${formatDateShort(l.day)}, hors période de cette facture${o ? ` — déjà dans la facture ${o.num} ?` : ''}` }], ecart: kbR2(l.tarif || 0) });
+      });
+      // V12.17 — lignes du PDF qui ne sont pas dans l'Excel (ex. « Retard Navette 30 min le 06/11 » : 0,5 × 35 € = 17,50 €)
+      const pdf = opts && opts.pdf;
+      const xlExtra = out.extras.filter(e => ['attente', 'autre', 'horsper', 'sansdate', 'avoir'].includes(e.type));
+      const usedX = new Set();
+      out.pdfLines = [];
+      ((pdf && pdf.lines) || []).forEach((pl, k) => {
+        if (kbDromyPdfIsMain(pl)) { out.pdfLines.push({ ...pl, main: true }); return; }
+        const same = xlExtra.find(e => !usedX.has(e.key) && kbR2(e.pD || 0) === pl.total);
+        if (same) { usedX.add(same.key); out.pdfLines.push({ ...pl, inXl: same.key }); return; }
+        const dm = String(pl.desc).match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?/);
+        let day = du;
+        if (dm) { const y = dm[3] || du.slice(0, 4); const d = `${y}-${dm[2].padStart(2, '0')}-${dm[1].padStart(2, '0')}`; if (/^\d{4}-\d{2}-\d{2}$/.test(d)) day = d; }
+        const att = /retard|attente/i.test(pl.desc);
+        const key = `pdf|${k}|${pl.total}`;
+        out.pdfLines.push({ ...pl, key });
+        out.extras.push({ key, type: 'pdf', day, label: `${pl.code ? pl.code + ' · ' : ''}${pl.desc}`, qD: pl.qty, pD: pl.total, pT: 0, pdfLine: true,
+          flags: [{ k: 'horscontrat', t: att
+            ? `Ligne du PDF absente de l'Excel : ${String(pl.qty).replace('.', ',')} h × ${kbEuro(pl.pu)} — l'attente navette n'est pas au contrat (réf. ${kbEuro(T.attente)}/h), à justifier`
+            : `Ligne du PDF absente de l'Excel (${String(pl.qty).replace('.', ',')} × ${kbEuro(pl.pu)}) : à justifier` }], ecart: pl.total });
+      });
       out.extras.sort((a, b) => a.day.localeCompare(b.day) || a.type.localeCompare(b.type));
       return out;
     }
@@ -18923,7 +19022,8 @@
       const totT = kbR2(all.reduce((s, l) => s + (acc[l.key] ? (l.pD || 0) : (l.pT || 0)), 0));
       const open = all.filter(l => l.flags && l.flags.some(x => !['nodata', 'absent'].includes(x.k)) && !acc[l.key] && (l.ecart !== 0 || l.flags.some(x => ['cartons', 'zone', 'echec', 'tarif', 'horszone', 'inconnu', 'enplus', 'horscontrat', 'prix'].includes(x.k))));
       const ht = f.pdf && f.pdf.ht != null ? f.pdf.ht : null;
-      return { totD, totT, ecart: kbR2((ht != null ? ht : totD) - totT), ht, pdfVsXl: ht != null ? kbR2(ht - totD) : null, open,
+      const pdfN = (f.res.extras || []).filter(l => l.pdfLine).length; // V12.17
+      return { totD, totT, ecart: kbR2((ht != null ? ht : totD) - totT), ht, pdfVsXl: ht != null ? kbR2(ht - totD) : null, open, pdfN,
         ttcOk: f.pdf && f.pdf.ht != null && f.pdf.ttc != null ? Math.abs(kbR2(f.pdf.ht * 1.2) - f.pdf.ttc) < 0.02 : null,
         cartD: (f.res.clients || []).reduce((s, l) => s + (l.qD || 0), 0), cartK: (f.res.clients || []).reduce((s, l) => s + (l.qK || 0), 0) };
     }
@@ -18982,7 +19082,9 @@
       const runControl = async (xlLines, pdfInfo, base) => {
         const du = (pdfInfo && pdfInfo.du) || (base && base.du) || kbPerRange(per).du;
         const au = (pdfInfo && pdfInfo.au) || (base && base.au) || kbPerRange(per).au;
-        const res = await kbDromyControl(xlLines, du, au, T, (d) => setBusy('Contrôle du ' + kbDayLbl(d) + '…'));
+        const others = Object.values(idx).filter(x => x && x.num !== ((pdfInfo && pdfInfo.num) || (base && base.num)));
+        const res = await kbDromyControl(xlLines, du, au, T, (d) => setBusy('Contrôle du ' + kbDayLbl(d) + '…'), { pdf: pdfInfo || (base && base.pdf) || null, others });
+        res.recap = xlLines.recap || null; res.notes = xlLines.notes || []; // V12.17
         return { num: (pdfInfo && pdfInfo.num) || (base && base.num) || ('SANS-N-' + du), per: kbPerOf(du), du, au, pdf: pdfInfo || (base && base.pdf) || null, res,
           tarifs: T, accepted: (base && base.accepted) || {}, status: (base && base.status) || '', note: (base && base.note) || '',
           files: (base && base.files) || {}, at: (base && base.at) || new Date().toISOString(), by: (base && base.by) || session.name, recalcAt: new Date().toISOString() };
@@ -19022,7 +19124,10 @@
           const st = await readCache(`dromyfile_${kbFactId(fact.num)}_xlsx`);
           if (!st || !st.b64) throw new Error('Excel d\'origine non enregistré : recharge-le');
           const lines = kbDromyParseXlsx(kbB64Buf(st.b64));
-          const f = await runControl(lines, fact.pdf, fact);
+          // V12.17 — relit aussi le PDF enregistré pour avoir ses lignes (factures contrôlées avant la V12.17)
+          let pdfInfo = fact.pdf;
+          try { const sp = await readCache(`dromyfile_${kbFactId(fact.num)}_pdf`); if (sp && sp.b64) { const p = await kbDromyParsePdf(kbB64Buf(sp.b64)); pdfInfo = { ...(fact.pdf || {}), lines: p.lines || [] }; } } catch (e) { console.warn('pdf Dromy', e); }
+          const f = await runControl(lines, pdfInfo, fact);
           await saveFact(f); setFact(f); showToast('🔄 Recalculé');
         } catch (e) { showToast('⚠️ ' + e.message); } finally { setBusy(''); }
       };
@@ -19176,13 +19281,13 @@
                   <span style={{ background: st.bg, color: st.c, fontWeight: 700, borderRadius: 20, padding: '6px 14px', fontSize: 15 }}>{st.lb}</span>
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  {big('Facturé HT', kbEuro(t.ht != null ? t.ht : t.totD), null, t.ht != null ? (Math.abs(t.pdfVsXl) < 0.01 ? '= total de l\'Excel ✓' : `⚠️ Excel = ${kbEuro(t.totD)}`) : 'total de l\'Excel (pas de PDF)')}
+                  {big('Facturé HT', kbEuro(t.ht != null ? t.ht : t.totD), null, t.ht != null ? (Math.abs(t.pdfVsXl) < 0.01 ? (t.pdfN ? `= Excel + ${t.pdfN} ligne(s) du PDF ✓` : '= total de l\'Excel ✓') : `⚠️ lignes lues = ${kbEuro(t.totD)}`) : 'total de l\'Excel (pas de PDF)')}
                   {big('Attendu (théorique) HT', kbEuro(t.totT), '#2c4a8c', 'contrat × nos livraisons')}
                   {big('Écart HT', (t.ecart > 0 ? '+' : '') + kbEuro(t.ecart), Math.abs(t.ecart) < 0.01 ? '#2e7d32' : t.ecart > 0 ? '#c62828' : '#2c4a8c', t.ecart > 0.009 ? 'payé en trop' : t.ecart < -0.009 ? 'en notre faveur' : 'facture juste 🎉')}
                   {big('Cartons', `${t.cartD} / ${t.cartK || '—'}`, null, 'Dromy / prépa')}
                 </div>
                 {fact.pdf && fact.pdf.ttc != null && <div style={{ fontSize: 12, color: t.ttcOk ? '#2e7d32' : '#c62828' }}>{t.ttcOk ? '✓' : '⚠️'} TTC {kbEuro(fact.pdf.ttc)} {t.ttcOk ? '= HT + TVA 20 %' : `≠ HT × 1,20 (${kbEuro(kbR2(fact.pdf.ht * 1.2))})`}</div>}
-                {fact.res.horsPeriode > 0 && <div className="alert-warning" style={{ fontSize: 13 }}>⚠️ {fact.res.horsPeriode} ligne(s) de l'Excel hors de la période de la facture (non comptées).</div>}
+                <DromyFactDetail fact={fact} t={t} />
 
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {fact.status !== 'validee'
@@ -19245,6 +19350,62 @@
             )}
             {!fact && !loadingF && inPer.length === 0 && <p style={{ fontSize: 13, color: 'var(--ink-mute)', marginBottom: 0 }}>Aucune facture enregistrée pour cette quinzaine.</p>}
           </div>
+        </div>
+      );
+    }
+    // V12.17 — tout ce qu'il y a dans le PDF et l'Excel de Dromy, lisible sans ouvrir les fichiers
+    function DromyFactDetail({ fact, t }) {
+      const res = fact.res || {};
+      const acc = fact.accepted || {};
+      const pls = res.pdfLines || [];
+      const rec = res.recap;
+      const notes = res.notes || [];
+      const all = [...(res.clients || []), ...(res.extras || [])];
+      // Écart expliqué : lignes ouvertes avec un montant, de la plus grosse à la plus petite
+      const why = t.open.filter(l => Math.abs(l.ecart || 0) >= 0.01).sort((a, b) => Math.abs(b.ecart) - Math.abs(a.ecart));
+      const accSum = kbR2(all.filter(l => acc[l.key]).reduce((s, l) => s + (l.ecart || 0), 0));
+      const cnt = {}; (res.clients || []).concat(res.extras || []).forEach(l => { if (l.pD != null && !l.pdfLine) { const k = kbR2(l.pD); cnt[k] = (cnt[k] || 0) + 1; } });
+      const old = fact.pdf && !fact.pdf.lines;
+      const cell = { padding: '4px 6px', borderBottom: '1px solid var(--line,#eee)' };
+      return (
+        <div className="card" style={{ padding: '10px 12px', background: '#fbfaf6', borderLeft: '4px solid ' + (Math.abs(t.ecart) < 0.01 ? '#2e7d32' : '#b85820') }}>
+          <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>💡 D'où vient l'écart ?</div>
+          {Math.abs(t.ecart) < 0.01
+            ? <div style={{ fontSize: 14 }}>Aucun écart{accSum ? ` (lignes acceptées : ${kbEuro(accSum)})` : ''}.</div>
+            : why.length
+              ? <div style={{ fontSize: 14 }}>{kbEuro(t.ecart)} d'écart = {why.slice(0, 4).map((l, i) => <span key={l.key}>{i ? ' + ' : ''}<b>{l.name || l.label}</b>{l.day ? ` (${kbDayLbl(l.day)})` : ''} {(l.ecart > 0 ? '+' : '') + kbEuro(l.ecart)}</span>)}{why.length > 4 ? ` + ${why.length - 4} autre(s) ligne(s)` : ''}. Voir « À vérifier » ci-dessous.</div>
+              : <div style={{ fontSize: 14 }}>{Math.abs(accSum) >= 0.01 ? `${kbEuro(accSum)} sur des lignes déjà acceptées. ` : ''}{Math.abs(kbR2(t.ecart - accSum)) >= 0.01 ? `${kbEuro(kbR2(t.ecart - accSum))} non expliqué(s) : le total du PDF ne correspond pas aux lignes lues.` : ''}</div>}
+          {old && <div className="alert-warning" style={{ fontSize: 13, marginTop: 6 }}>Facture contrôlée avant la V12.17 : touche 🔄 Recalculer pour lire les lignes du PDF.</div>}
+
+          {pls.length > 0 && <div style={{ marginTop: 10 }}>
+            <div style={{ fontWeight: 700, fontSize: 13 }}>🧾 Lignes de la facture PDF</div>
+            {pls.map((pl, i) => {
+              const a = pl.key && acc[pl.key];
+              const st = pl.main ? (Math.abs(kbR2(pl.total - kbR2(all.filter(l => !l.pdfLine).reduce((s, l) => s + (l.pD || 0), 0)))) < 0.01 ? ['= lignes de l\'Excel ✓', '#2e7d32'] : ['≠ lignes de l\'Excel', '#c62828'])
+                : pl.inXl ? ['aussi dans l\'Excel ✓', '#2e7d32'] : a ? [`acceptée (${a})`, '#2e7d32'] : ['absente de l\'Excel → à vérifier', '#c62828'];
+              return (
+                <div key={i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', fontSize: 13, padding: '5px 0', borderBottom: '1px solid var(--line,#eee)' }}>
+                  <div style={{ flex: '1 1 220px' }}><b>{pl.code || 'Ligne'}</b> · {pl.desc}<div style={{ fontSize: 11, color: st[1], fontWeight: 600 }}>{st[0]}</div></div>
+                  <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{String(pl.qty).replace('.', ',')} × {kbEuro(pl.pu)}<div style={{ fontWeight: 700, fontSize: 15 }}>{kbEuro(pl.total)}</div></div>
+                </div>
+              );
+            })}
+          </div>}
+
+          {notes.length > 0 && <div style={{ marginTop: 10, fontSize: 13 }}>
+            <div style={{ fontWeight: 700 }}>📝 Notes de Dromy dans l'Excel</div>
+            {notes.map((n, i) => <div key={i} style={{ padding: '2px 0' }}>« {n} »</div>)}
+          </div>}
+
+          {rec && rec.rows && <details style={{ marginTop: 10 }}>
+            <summary style={{ fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>📊 Récap de Dromy dans l'Excel : {rec.total ? `${rec.total.n} lignes · ${kbEuro(rec.total.tot)}` : ''}{rec.rows.some(r => (cnt[r.p] || 0) !== r.n) ? ' ⚠️ ne correspond pas aux lignes' : ' ✓'}</summary>
+            <div style={{ overflowX: 'auto' }}><table style={{ borderCollapse: 'collapse', fontSize: 12, marginTop: 4 }}>
+              <thead><tr style={{ textAlign: 'left' }}><th style={cell}>Tarif</th><th style={cell}>Dromy compte</th><th style={cell}>Lignes lues</th><th style={cell}>Montant Dromy</th></tr></thead>
+              <tbody>{rec.rows.map((r, i) => { const bad = (cnt[r.p] || 0) !== r.n; return <tr key={i} style={bad ? { color: '#c62828', fontWeight: 700 } : undefined}><td style={cell}>{kbEuro(r.p)}</td><td style={cell}>{r.n}</td><td style={cell}>{cnt[r.p] || 0}</td><td style={cell}>{kbEuro(r.tot)}</td></tr>; })}
+                {rec.total && <tr style={{ fontWeight: 700 }}><td style={cell}>Total</td><td style={cell}>{rec.total.n}</td><td style={cell}></td><td style={cell}>{kbEuro(rec.total.tot)}</td></tr>}</tbody>
+            </table></div>
+          </details>}
+          {fact.res.horsPeriode > 0 && <div style={{ fontSize: 12, color: '#7a3b00', marginTop: 6 }}>⚠️ {fact.res.horsPeriode} ligne(s) de l'Excel hors de la période : montrées dans « À vérifier ».</div>}
         </div>
       );
     }
