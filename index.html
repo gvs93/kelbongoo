@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.17) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.18) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.17';
+const APP_VERSION = 'V12.18';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -1958,6 +1958,36 @@ function kbLmAttribution(lastminute, site, clients) {
     byClient,
     left
   };
+}
+function kbRecepId(site, lineId) {
+  return ('recep|' + encodeURIComponent(String(site || '') + '|' + String(lineId || ''))).slice(0, 700);
+}
+function kbRecepGet(acks, site, lineId) {
+  const a = acks && acks[kbRecepId(site, lineId)];
+  return a && a.done ? a : null;
+}
+function kbLmAttrRecep(attr, acks, site) {
+  const ko = new Set(attr.lines.filter(l => {
+    const a = kbRecepGet(acks, site, l.id);
+    return a && a.arrived === false;
+  }).map(l => l.id));
+  if (!ko.size) return attr;
+  const byClient = {};
+  Object.entries(attr.byClient).forEach(([k, arr]) => {
+    const a = arr.filter(x => !ko.has(x.lmId));
+    if (a.length) byClient[k] = a;
+  });
+  return {
+    lines: attr.lines.filter(l => !ko.has(l.id)),
+    byClient,
+    left: attr.left.filter(x => !ko.has(x.lmId))
+  };
+}
+function kbLmPending(attr, acks, site) {
+  return attr.lines.filter(l => !kbRecepGet(acks, site, l.id));
+}
+function kbKoRows(o, arrivedLines) {
+  return (o.removed || []).filter(r => r._lmKo && !(arrivedLines || []).some(l => kbLmMatch(l, r)));
 }
 function kbIsSecure() {
   const c = window.__kbClaims;
@@ -10266,7 +10296,7 @@ function ClientsPage({
     }
     return Object.values(groups).map(mergeClientOrders).filter(Boolean);
   }, [visibleRaw]);
-  const lmAttr = React.useMemo(() => kbLmAttribution(lastminute, currentSite, visible), [lastminute, currentSite, visible]);
+  const lmAttrAll = React.useMemo(() => kbLmAttribution(lastminute, currentSite, visible), [lastminute, currentSite, visible]);
   const [lmOpen, setLmOpen] = React.useState(false);
   const [lmDone, setLmDone] = React.useState({});
   React.useEffect(() => {
@@ -10279,6 +10309,142 @@ function ClientsPage({
     });
     return u;
   }, []);
+  const showToast = React.useContext(ToastContext);
+  const lmAttr = React.useMemo(() => kbLmAttrRecep(lmAttrAll, lmDone, currentSite), [lmAttrAll, lmDone, currentSite]);
+  const lmPending = React.useMemo(() => isClosed ? [] : kbLmPending(lmAttrAll, lmDone, currentSite), [lmAttrAll, lmDone, currentSite, isClosed]);
+  const lmArrived = React.useMemo(() => lmAttrAll.lines.filter(l => {
+    const a = kbRecepGet(lmDone, currentSite, l.id);
+    return a && a.arrived;
+  }), [lmAttrAll, lmDone, currentSite]);
+  const recepBlock = () => {
+    if (!lmPending.length) return false;
+    alert(`📦 Réception dernière minute à faire d'abord\n\n${lmPending.map(l => '• ' + kbProdName(l.produit) + ' ×' + l.total).join('\n')}\n\nDis en haut de la liste si chaque produit est ✅ arrivé ou ❌ pas arrivé : c'est ce qui décide de la FACTURATION des clients.`);
+    return true;
+  };
+  const lmAddWrite = async (day, k, items, who, at) => storage.setDoc(`day_${day}_lmdone`, ('lmadd|' + encodeURIComponent(String(k))).slice(0, 700), {
+    kind: 'lmadd',
+    orderIds: String(k).split('|'),
+    items,
+    done: items.length > 0,
+    by: who,
+    at,
+    auto: 'reception'
+  }, {
+    replace: true
+  });
+  const lmAddItems = (arr, acks, extraId, dropId) => arr.filter(x => !x.certain && x.lmId !== dropId && (x.lmId === extraId || (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived)).map(p => ({
+    productId: String(p.productId || ''),
+    produit: p.produit || '',
+    producteur: p.producteur || '',
+    qty: Number(p.qty) || 1
+  }));
+  const lmRefundIds = line => {
+    const out = [];
+    visible.forEach(o => (o.items || []).forEach(it => {
+      if (!it._lm || !kbLmMatch(line, it)) return;
+      out.push({
+        o,
+        it,
+        id: `${o.orderId}__${it.id || normalizeText(it.produit)}`
+      });
+    }));
+    return out;
+  };
+  const setRecep = async (line, arrived) => {
+    if (isClosed) return;
+    const nCli = Object.values(lmAttrAll.byClient).filter(arr => arr.some(x => x.lmId === line.id)).length;
+    const msg = arrived ? `✅ « ${kbProdName(line.produit)} » ×${line.total} est bien ARRIVÉ ?\n\nIl sera donné et FACTURÉ aux ${nCli} client(s) prévus.\nS'il en manque pour un client : retire-le dans sa fiche.` : `❌ « ${kbProdName(line.produit)} » n'est PAS arrivé ?\n\nNon donné et NON FACTURÉ aux ${nCli} client(s) prévus.`;
+    if (!window.confirm(msg)) return;
+    const day = activeDay(),
+      who = session && session.name || 'distrib',
+      at = new Date().toISOString();
+    const acks2 = {
+      ...lmDone,
+      [kbRecepId(currentSite, line.id)]: {
+        done: true,
+        arrived: !!arrived
+      }
+    };
+    try {
+      await storage.setDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id), {
+        done: true,
+        arrived: !!arrived,
+        site: currentSite,
+        lineId: String(line.id),
+        produit: line.produit || '',
+        producteur: line.producteur || '',
+        productId: String(line.productId || ''),
+        certain: !!line.certain,
+        qty: Number(line.total) || 0,
+        by: who,
+        at
+      }, {
+        replace: true
+      });
+      if (arrived && !line.certain) {
+        for (const [k, arr] of Object.entries(lmAttrAll.byClient)) if (arr.some(x => x.lmId === line.id)) await lmAddWrite(day, k, lmAddItems(arr, acks2, line.id), who, at);
+      }
+      if (!arrived && line.certain) {
+        for (const {
+          o,
+          it,
+          id
+        } of lmRefundIds(line)) {
+          const q = Number(it.qty || it.quantity) || 1,
+            cents = (it.consumer_price || 0) * q;
+          await storage.setDoc(`day_${day}_refunds`, id, {
+            orderId: o.orderId,
+            productId: it.id || '',
+            produit: it.produit,
+            producteur: it.producteur || '',
+            client: o.name || displayName(o),
+            email: o.email || '',
+            site: o.site,
+            qty: q,
+            qtyLine: q,
+            lineCents: cents,
+            pct: 100,
+            refundCents: cents,
+            mode: 'total',
+            detail: 'Dernière minute pas arrivée (réception boutique)',
+            status: 'a_qualifier',
+            reason: '',
+            createdBy: who,
+            createdAt: at,
+            retourPdp: false,
+            retourDlc: '',
+            retWhy: 'absent',
+            unit: 0,
+            prepPct: 0,
+            prepN: 0,
+            dlc: '',
+            onPrep: false,
+            lmKo: true
+          });
+        }
+      }
+      showToast(arrived ? `✅ ${kbProdName(line.produit)} arrivé · facturé aux clients` : `❌ ${kbProdName(line.produit)} pas arrivé · non facturé`);
+    } catch (e) {
+      alert('Enregistrement impossible : ' + (e.message || e));
+    }
+  };
+  const resetRecep = async (line, a) => {
+    if (isClosed || !window.confirm(`↩ Modifier la réception de « ${kbProdName(line.produit)} » ?`)) return;
+    const day = activeDay(),
+      who = session && session.name || 'distrib',
+      at = new Date().toISOString();
+    try {
+      await storage.deleteDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id));
+      if (a.arrived && !line.certain) {
+        for (const [k, arr] of Object.entries(lmAttrAll.byClient)) if (arr.some(x => x.lmId === line.id)) await lmAddWrite(day, k, lmAddItems(arr, lmDone, null, line.id), who, at);
+      }
+      if (!a.arrived && line.certain) for (const {
+        id
+      } of lmRefundIds(line)) await storage.deleteDoc(`day_${day}_refunds`, id).catch(() => {});
+    } catch (e) {
+      alert('Enregistrement impossible : ' + (e.message || e));
+    }
+  };
   const isPassed = o => {
     const ids = o._subOrderIds || [o.orderId];
     return ids.length > 0 && ids.every(id => statusMap[id]?.passed);
@@ -10298,6 +10464,7 @@ function ClientsPage({
   const arrivedAt = o => (o._subOrderIds || [o.orderId]).map(id => statusMap[id]?.arrivedAt).filter(Boolean).sort()[0] || '';
   const setArrived = async (order, on) => {
     if (isClosed) return;
+    if (on && recepBlock()) return;
     const ids = order._subOrderIds || [order.orderId];
     const at = new Date().toISOString();
     try {
@@ -10330,6 +10497,7 @@ function ClientsPage({
   const togglePassed = async order => {
     if (isClosed) return;
     const newPassed = !isPassed(order);
+    if (newPassed && recepBlock()) return;
     const ids = order._subOrderIds || [order.orderId];
     for (const id of ids) {
       await storage.setDoc(`day_${activeDay()}_statuses`, id, {
@@ -10393,7 +10561,120 @@ function ClientsPage({
     className: "alert-info"
   }, "\uD83D\uDCE6 Pas de dispatch charg\xE9 pour ", currentSite, ". Charge les donn\xE9es du jour dans ", React.createElement("strong", null, "Admin"), " pour voir le d\xE9tail par casier."), !isV4Data && dispatch && React.createElement("div", {
     className: "alert-success"
-  }, "\uD83D\uDCE6 Dispatch charg\xE9", dispatch.meta?.parts?.length ? ` (${dispatch.meta.parts.join(' · ')})` : '', dispatch.meta?.uploadedBy ? ` · par ${dispatch.meta.uploadedBy}` : '', " \u2014 clique un client pour voir ses casiers."), lmAttr.lines.length > 0 && (() => {
+  }, "\uD83D\uDCE6 Dispatch charg\xE9", dispatch.meta?.parts?.length ? ` (${dispatch.meta.parts.join(' · ')})` : '', dispatch.meta?.uploadedBy ? ` · par ${dispatch.meta.uploadedBy}` : '', " \u2014 clique un client pour voir ses casiers."), lmPending.length > 0 && React.createElement("div", {
+    style: {
+      border: '5px solid var(--danger)',
+      borderRadius: 16,
+      background: '#fff5f5',
+      padding: '14px',
+      boxShadow: 'var(--shadow-sm)'
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 22,
+      fontWeight: 800,
+      color: 'var(--danger)',
+      lineHeight: 1.15
+    }
+  }, "\uD83D\uDCE6 R\xC9CEPTION DERNI\xC8RE MINUTE \u2014 OBLIGATOIRE"), React.createElement("div", {
+    style: {
+      fontSize: 15,
+      fontWeight: 600,
+      margin: '6px 0 10px',
+      lineHeight: 1.35
+    }
+  }, "Avant de servir les clients, dis pour ", React.createElement("b", null, "chaque produit"), " s'il est arriv\xE9. ", React.createElement("b", null, "C'est la facturation :"), " \u2705 arriv\xE9 = donn\xE9 et factur\xE9 aux clients \xB7 \u274C pas arriv\xE9 = non donn\xE9, non factur\xE9.", React.createElement("span", {
+    style: {
+      display: 'block',
+      color: 'var(--danger)',
+      marginTop: 4
+    }
+  }, "Tant que ce n'est pas fait, aucun client ne peut \xEAtre valid\xE9.")), lmPending.map(l => React.createElement("div", {
+    key: l.id,
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 10,
+      flexWrap: 'wrap',
+      padding: '10px 0',
+      borderTop: '2px dashed #f3b4b4'
+    }
+  }, React.createElement(KbQty, {
+    q: l.total,
+    big: true
+  }), React.createElement("span", {
+    style: {
+      flex: '1 1 160px',
+      minWidth: 0,
+      fontSize: 19,
+      fontWeight: 700,
+      lineHeight: 1.2,
+      overflowWrap: 'anywhere'
+    }
+  }, kbProdName(l.produit), React.createElement("span", {
+    style: {
+      display: 'block',
+      fontSize: 12,
+      fontWeight: 700,
+      color: 'var(--ink-soft)'
+    }
+  }, l.certain ? '🟣 prévu en prépa' : '🚚 dispatch dernière minute')), React.createElement("div", {
+    style: {
+      display: 'flex',
+      gap: 8,
+      flex: '0 0 auto'
+    }
+  }, React.createElement("button", {
+    className: "btn-primary",
+    style: {
+      padding: '12px 14px',
+      fontSize: 16,
+      fontWeight: 800
+    },
+    onClick: () => setRecep(l, true)
+  }, "\u2705 Arriv\xE9"), React.createElement("button", {
+    className: "btn-secondary",
+    style: {
+      padding: '12px 14px',
+      fontSize: 16,
+      fontWeight: 800,
+      color: 'var(--danger)',
+      borderColor: 'var(--danger)'
+    },
+    onClick: () => setRecep(l, false)
+  }, "\u274C Pas arriv\xE9"))))), lmPending.length === 0 && lmAttrAll.lines.some(l => kbRecepGet(lmDone, currentSite, l.id)) && React.createElement("details", {
+    style: {
+      fontSize: 13
+    }
+  }, React.createElement("summary", {
+    style: {
+      cursor: 'pointer',
+      color: 'var(--ink-soft)',
+      fontWeight: 600
+    }
+  }, "\uD83D\uDCE6 R\xE9ception derni\xE8re minute faite \xB7 voir / modifier"), lmAttrAll.lines.map(l => {
+    const a = kbRecepGet(lmDone, currentSite, l.id);
+    return a ? React.createElement("div", {
+      key: l.id,
+      style: {
+        display: 'flex',
+        gap: 8,
+        alignItems: 'center',
+        padding: '4px 0'
+      }
+    }, React.createElement("span", {
+      style: {
+        flex: 1
+      }
+    }, a.arrived ? '✅' : '❌', " ", kbProdName(l.produit), " \xD7", l.total, " \u2014 ", a.by || '?'), !isClosed && React.createElement("button", {
+      className: "btn-ghost",
+      style: {
+        fontSize: 12,
+        padding: '2px 8px'
+      },
+      onClick: () => resetRecep(l, a)
+    }, "\u21A9 modifier")) : null;
+  })), lmAttr.lines.length > 0 && lmPending.length === 0 && (() => {
     const nbTodo = Object.entries(lmAttr.byClient).reduce((t, [k, arr]) => t + arr.filter(x => !lmDone[kbLmDoneId(x.lmId, k)]).length, 0);
     if (nbTodo === 0) return React.createElement("button", {
       className: "btn-ghost",
@@ -10864,7 +11145,7 @@ function ClientsPage({
         color: 'var(--warn)',
         whiteSpace: 'nowrap'
       }
-    }, "pain \xB7 ND")))), (o.removed || []).some(r => r._lmKo) && !kbAckOk(lmDone, 'ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo)) && React.createElement("div", {
+    }, "pain \xB7 ND")))), kbKoRows(o, lmArrived).length > 0 && !kbAckOk(lmDone, 'ko', kbClientKey(o), kbKoRows(o, lmArrived)) && React.createElement("div", {
       style: {
         marginTop: 8,
         color: '#fff',
@@ -10881,7 +11162,7 @@ function ClientsPage({
         letterSpacing: '.03em',
         marginBottom: 4
       }
-    }, "\u274C Rupture finalement (pr\xE9vu en derni\xE8re minute) \u2014 non livr\xE9, non factur\xE9"), (o.removed || []).filter(r => r._lmKo).map((p, k) => React.createElement("div", {
+    }, "\u274C Rupture finalement (pr\xE9vu en derni\xE8re minute) \u2014 non livr\xE9, non factur\xE9"), kbKoRows(o, lmArrived).map((p, k) => React.createElement("div", {
       key: 'ko' + k,
       style: {
         display: 'flex',
@@ -10902,7 +11183,7 @@ function ClientsPage({
       p: p
     })))), React.createElement(KbAckBtn, {
       label: "\u2705 C'est not\xE9 : pas donn\xE9 au client",
-      onClick: () => kbAckSet('ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo), true, session.name)
+      onClick: () => kbAckSet('ko', kbClientKey(o), kbKoRows(o, lmArrived), true, session.name)
     })), lmItems.length > 0 && !kbAckOk(lmDone, 'lm', kbClientKey(o), lmItems) && React.createElement("div", {
       style: {
         marginTop: 8,
@@ -11134,6 +11415,7 @@ function ClientsPage({
     order: selectedClient,
     lmByCasier: lmByCasier,
     lmList: lmAttr.byClient[kbClientKey(selectedClient)] || [],
+    lmArrived: lmArrived,
     acks: lmDone,
     session: session,
     onClose: () => setSelectedClient(null)
@@ -12132,6 +12414,7 @@ function ClientDetailV4({
   order,
   lmByCasier,
   lmList,
+  lmArrived = [],
   acks,
   session,
   onClose
@@ -12722,7 +13005,7 @@ function ClientDetailV4({
     items: o.frais,
     color: "var(--accent)"
   }), (() => {
-    const ko = (o.removed || []).filter(r => r._lmKo),
+    const ko = kbKoRows(o, lmArrived),
       a = ko.length ? kbAckOk(acks, 'ko', kbClientKey(o), ko) : null;
     return a ? React.createElement("div", {
       style: {
@@ -12733,7 +13016,7 @@ function ClientDetailV4({
       txt: "rupture finalement notée (non facturée)",
       onUndo: () => kbAckSet('ko', kbClientKey(o), ko, false, session.name)
     })) : null;
-  })(), (o.removed || []).some(r => r._lmKo) && !kbAckOk(acks, 'ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo)) && React.createElement("div", {
+  })(), kbKoRows(o, lmArrived).length > 0 && !kbAckOk(acks, 'ko', kbClientKey(o), kbKoRows(o, lmArrived)) && React.createElement("div", {
     style: {
       marginBottom: 12,
       background: '#e65100',
@@ -12754,7 +13037,7 @@ function ClientDetailV4({
       fontWeight: 600,
       marginBottom: 6
     }
-  }, "Prévu en dernière minute mais pas arrivé : non livré, non facturé."), (o.removed || []).filter(r => r._lmKo).map((p, i) => React.createElement("div", {
+  }, "Prévu en dernière minute mais pas arrivé : non livré, non facturé."), kbKoRows(o, lmArrived).map((p, i) => React.createElement("div", {
     key: i,
     style: {
       display: 'flex',
@@ -12777,7 +13060,7 @@ function ClientDetailV4({
     p: p
   })))), React.createElement(KbAckBtn, {
     label: "✅ C'est noté : pas donné au client",
-    onClick: () => kbAckSet('ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo), true, session.name)
+    onClick: () => kbAckSet('ko', kbClientKey(o), kbKoRows(o, lmArrived), true, session.name)
   })), lm.length > 0 && kbAckOk(acks, 'lm', kbClientKey(o), lm) && React.createElement("div", {
     style: {
       marginBottom: 12
@@ -51605,16 +51888,6 @@ function PrepDispatchPage({
     return !!(r && r.l.some(p => p.produit === produit && p.certain));
   });
   const setNdFait = async (keys, on, opts) => {
-    if (on && !(opts && opts.confirmed)) {
-      const pend = lmCertainPending(keys);
-      if (pend.length) {
-        setLmAsk({
-          keys,
-          pend
-        });
-        return;
-      }
-    }
     const who = session.name || 'prépa';
     const before = ndDoneCount;
     try {

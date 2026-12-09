@@ -825,7 +825,17 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.17';
+    const APP_VERSION = 'V12.18';
+    // V12.18 — (09/12/2026) DERNIÈRE MINUTE : RÉCEPTION OBLIGATOIRE EN DISTRIB (demande Henry, raclette du 09/12 en « pas arrivé »
+    //   la veille → donnée gratuitement). • Prépa : plus de question « est-il ARRIVÉ ? » au ✓ Fait d'un 🟣 (V12.16) : le produit
+    //   arrive le lendemain, il reste « certain » donc facturé. Le bouton « ❌ Pas arrivé » de l'onglet Dernière minute reste.
+    //   • Distrib : bandeau 📦 RÉCEPTION DERNIÈRE MINUTE en tête de la liste clients, pour CHAQUE produit (🟣 prévu en prépa
+    //   ET dispatch dernière minute, y compris ajouté à la main en prépa) : ✅ Arrivé / ❌ Pas arrivé. Tant qu'un produit
+    //   n'est pas répondu, AUCUN client ne peut être mis « au comptoir » ni « parti » (facturation).
+    //   ✅ Arrivé (dispatch non prévu) → facturé automatiquement : day_<j>_lmdone/lmadd|<client> (KBG_AncienDistrib le
+    //   « Remet » sur l'ancien site au report du soir) ; le « pas arrivé » éventuel de la prépa n'est plus affiché.
+    //   ❌ Pas arrivé → la ligne sort du rangement ; 🟣 prévu (compté présent) → retrait total day_<j>_refunds (lmKo).
+    //   Réponse stockée day_<j>_lmdone/recep|<lieu|ligne>, modifiable (↩) tant que la distrib n'est pas clôturée.
     // V12.17 — SÉCURITÉ : PDF.js 3.11 (CVE-2024-4367, code JS exécuté par un PDF piégé) → isEvalSupported: false sur les 3 lectures PDF
     // V12.17 — 🧾 Factures Dromy lisibles SANS ouvrir les fichiers (demande Henry 07/12, FA-202611-1902 : écart 17,50 €
     //   = ligne « Autres · Retard Navette 30 min le 06/11 » du PDF, absente de l'Excel). Le PDF est lu LIGNE PAR LIGNE
@@ -2340,6 +2350,21 @@
       for (const c of Object.values(cert)) lines.push(c);
       return { lines, byClient, left };
     }
+    // V12.18 — RÉCEPTION des dernières minutes en distrib (obligatoire avant de servir) : day_<jour>_lmdone/recep|<lieu|ligne>
+    //   { done:true, arrived, site, lineId, produit, producteur, productId, certain, qty, by, at }
+    function kbRecepId(site, lineId) { return ('recep|' + encodeURIComponent(String(site || '') + '|' + String(lineId || ''))).slice(0, 700); }
+    function kbRecepGet(acks, site, lineId) { const a = acks && acks[kbRecepId(site, lineId)]; return a && a.done ? a : null; }
+    // lignes déclarées « pas arrivé » retirées de l'attribution (rien à ranger, rien à donner)
+    function kbLmAttrRecep(attr, acks, site) {
+      const ko = new Set(attr.lines.filter(l => { const a = kbRecepGet(acks, site, l.id); return a && a.arrived === false; }).map(l => l.id));
+      if (!ko.size) return attr;
+      const byClient = {};
+      Object.entries(attr.byClient).forEach(([k, arr]) => { const a = arr.filter(x => !ko.has(x.lmId)); if (a.length) byClient[k] = a; });
+      return { lines: attr.lines.filter(l => !ko.has(l.id)), byClient, left: attr.left.filter(x => !ko.has(x.lmId)) };
+    }
+    function kbLmPending(attr, acks, site) { return attr.lines.filter(l => !kbRecepGet(acks, site, l.id)); }
+    // « pas arrivé » noté en prépa mais produit reçu en boutique (ligne ✅ Arrivé) → plus de bandeau « non facturé »
+    function kbKoRows(o, arrivedLines) { return (o.removed || []).filter(r => r._lmKo && !(arrivedLines || []).some(l => kbLmMatch(l, r))); }
     function kbIsSecure() { const c = window.__kbClaims; return !!(c && (c.admin === true || c.kbSecure === true)); }
     function kbSessionMatchesClaims(sess) {
       const c = window.__kbClaims;
@@ -7363,10 +7388,70 @@
         return Object.values(groups).map(mergeClientOrders).filter(Boolean);
       }, [visibleRaw]);
       // V9.82 — dispatch dernière minute attribué aux clients (ruptures réelles)
-      const lmAttr = React.useMemo(() => kbLmAttribution(lastminute, currentSite, visible), [lastminute, currentSite, visible]);
+      const lmAttrAll = React.useMemo(() => kbLmAttribution(lastminute, currentSite, visible), [lastminute, currentSite, visible]);
       const [lmOpen, setLmOpen] = React.useState(false);
       const [lmDone, setLmDone] = React.useState({});
       React.useEffect(() => { const u = storage.subscribe(`day_${activeDay()}_lmdone`, arr => { const m = {}; (arr || []).forEach(d => { if (d.done) m[d.id] = d; }); setLmDone(m); }); return u; }, []);
+      // V12.18 — réception obligatoire des dernières minutes
+      const showToast = React.useContext(ToastContext);
+      const lmAttr = React.useMemo(() => kbLmAttrRecep(lmAttrAll, lmDone, currentSite), [lmAttrAll, lmDone, currentSite]);
+      const lmPending = React.useMemo(() => isClosed ? [] : kbLmPending(lmAttrAll, lmDone, currentSite), [lmAttrAll, lmDone, currentSite, isClosed]);
+      const lmArrived = React.useMemo(() => lmAttrAll.lines.filter(l => { const a = kbRecepGet(lmDone, currentSite, l.id); return a && a.arrived; }), [lmAttrAll, lmDone, currentSite]);
+      const recepBlock = () => {
+        if (!lmPending.length) return false;
+        alert(`📦 Réception dernière minute à faire d'abord\n\n${lmPending.map(l => '• ' + kbProdName(l.produit) + ' ×' + l.total).join('\n')}\n\nDis en haut de la liste si chaque produit est ✅ arrivé ou ❌ pas arrivé : c'est ce qui décide de la FACTURATION des clients.`);
+        return true;
+      };
+      const lmAddWrite = async (day, k, items, who, at) => storage.setDoc(`day_${day}_lmdone`, ('lmadd|' + encodeURIComponent(String(k))).slice(0, 700),
+        { kind: 'lmadd', orderIds: String(k).split('|'), items, done: items.length > 0, by: who, at, auto: 'reception' }, { replace: true });
+      const lmAddItems = (arr, acks, extraId, dropId) => arr.filter(x => !x.certain && x.lmId !== dropId && (x.lmId === extraId || (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived))
+        .map(p => ({ productId: String(p.productId || ''), produit: p.produit || '', producteur: p.producteur || '', qty: Number(p.qty) || 1 }));
+      const lmRefundIds = (line) => {
+        const out = [];
+        visible.forEach(o => (o.items || []).forEach(it => {
+          if (!it._lm || !kbLmMatch(line, it)) return;
+          out.push({ o, it, id: `${o.orderId}__${it.id || normalizeText(it.produit)}` });
+        }));
+        return out;
+      };
+      const setRecep = async (line, arrived) => {
+        if (isClosed) return;
+        const nCli = Object.values(lmAttrAll.byClient).filter(arr => arr.some(x => x.lmId === line.id)).length;
+        const msg = arrived
+          ? `✅ « ${kbProdName(line.produit)} » ×${line.total} est bien ARRIVÉ ?\n\nIl sera donné et FACTURÉ aux ${nCli} client(s) prévus.\nS'il en manque pour un client : retire-le dans sa fiche.`
+          : `❌ « ${kbProdName(line.produit)} » n'est PAS arrivé ?\n\nNon donné et NON FACTURÉ aux ${nCli} client(s) prévus.`;
+        if (!window.confirm(msg)) return;
+        const day = activeDay(), who = (session && session.name) || 'distrib', at = new Date().toISOString();
+        const acks2 = { ...lmDone, [kbRecepId(currentSite, line.id)]: { done: true, arrived: !!arrived } };
+        try {
+          await storage.setDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id), { done: true, arrived: !!arrived, site: currentSite, lineId: String(line.id),
+            produit: line.produit || '', producteur: line.producteur || '', productId: String(line.productId || ''), certain: !!line.certain, qty: Number(line.total) || 0, by: who, at }, { replace: true });
+          if (arrived && !line.certain) {
+            for (const [k, arr] of Object.entries(lmAttrAll.byClient)) if (arr.some(x => x.lmId === line.id)) await lmAddWrite(day, k, lmAddItems(arr, acks2, line.id), who, at);
+          }
+          if (!arrived && line.certain) {
+            for (const { o, it, id } of lmRefundIds(line)) {
+              const q = Number(it.qty || it.quantity) || 1, cents = (it.consumer_price || 0) * q;
+              await storage.setDoc(`day_${day}_refunds`, id, { orderId: o.orderId, productId: it.id || '', produit: it.produit, producteur: it.producteur || '',
+                client: o.name || displayName(o), email: o.email || '', site: o.site, qty: q, qtyLine: q, lineCents: cents, pct: 100, refundCents: cents, mode: 'total',
+                detail: 'Dernière minute pas arrivée (réception boutique)', status: 'a_qualifier', reason: '', createdBy: who, createdAt: at,
+                retourPdp: false, retourDlc: '', retWhy: 'absent', unit: 0, prepPct: 0, prepN: 0, dlc: '', onPrep: false, lmKo: true });
+            }
+          }
+          showToast(arrived ? `✅ ${kbProdName(line.produit)} arrivé · facturé aux clients` : `❌ ${kbProdName(line.produit)} pas arrivé · non facturé`);
+        } catch (e) { alert('Enregistrement impossible : ' + (e.message || e)); }
+      };
+      const resetRecep = async (line, a) => {
+        if (isClosed || !window.confirm(`↩ Modifier la réception de « ${kbProdName(line.produit)} » ?`)) return;
+        const day = activeDay(), who = (session && session.name) || 'distrib', at = new Date().toISOString();
+        try {
+          await storage.deleteDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id));
+          if (a.arrived && !line.certain) {
+            for (const [k, arr] of Object.entries(lmAttrAll.byClient)) if (arr.some(x => x.lmId === line.id)) await lmAddWrite(day, k, lmAddItems(arr, lmDone, null, line.id), who, at);
+          }
+          if (!a.arrived && line.certain) for (const { id } of lmRefundIds(line)) await storage.deleteDoc(`day_${day}_refunds`, id).catch(() => {});
+        } catch (e) { alert('Enregistrement impossible : ' + (e.message || e)); }
+      };
 
       const isPassed = (o) => {
         const ids = o._subOrderIds || [o.orderId];
@@ -7384,6 +7469,7 @@
       const arrivedAt = (o) => (o._subOrderIds || [o.orderId]).map(id => statusMap[id]?.arrivedAt).filter(Boolean).sort()[0] || '';
       const setArrived = async (order, on) => {
         if (isClosed) return;
+        if (on && recepBlock()) return; // V12.18
         const ids = order._subOrderIds || [order.orderId];
         const at = new Date().toISOString();
         try {
@@ -7400,6 +7486,7 @@
       const togglePassed = async (order) => {
         if (isClosed) return;
         const newPassed = !isPassed(order);
+        if (newPassed && recepBlock()) return; // V12.18
         const ids = order._subOrderIds || [order.orderId];
         for (const id of ids) {
           await storage.setDoc(`day_${activeDay()}_statuses`, id, {
@@ -7478,7 +7565,38 @@
             </div>
           )}
 
-          {lmAttr.lines.length > 0 && (() => {
+          {/* ============ V12.18 — RÉCEPTION DERNIÈRE MINUTE (obligatoire) ============ */}
+          {lmPending.length > 0 && (
+            <div style={{ border: '5px solid var(--danger)', borderRadius: 16, background: '#fff5f5', padding: '14px', boxShadow: 'var(--shadow-sm)' }}>
+              <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--danger)', lineHeight: 1.15 }}>📦 RÉCEPTION DERNIÈRE MINUTE — OBLIGATOIRE</div>
+              <div style={{ fontSize: 15, fontWeight: 600, margin: '6px 0 10px', lineHeight: 1.35 }}>
+                Avant de servir les clients, dis pour <b>chaque produit</b> s'il est arrivé. <b>C'est la facturation :</b> ✅ arrivé = donné et facturé aux clients · ❌ pas arrivé = non donné, non facturé.
+                <span style={{ display: 'block', color: 'var(--danger)', marginTop: 4 }}>Tant que ce n'est pas fait, aucun client ne peut être validé.</span>
+              </div>
+              {lmPending.map(l => (
+                <div key={l.id} style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '10px 0', borderTop: '2px dashed #f3b4b4' }}>
+                  <KbQty q={l.total} big />
+                  <span style={{ flex: '1 1 160px', minWidth: 0, fontSize: 19, fontWeight: 700, lineHeight: 1.2, overflowWrap: 'anywhere' }}>{kbProdName(l.produit)}
+                    <span style={{ display: 'block', fontSize: 12, fontWeight: 700, color: 'var(--ink-soft)' }}>{l.certain ? '🟣 prévu en prépa' : '🚚 dispatch dernière minute'}</span></span>
+                  <div style={{ display: 'flex', gap: 8, flex: '0 0 auto' }}>
+                    <button className="btn-primary" style={{ padding: '12px 14px', fontSize: 16, fontWeight: 800 }} onClick={() => setRecep(l, true)}>✅ Arrivé</button>
+                    <button className="btn-secondary" style={{ padding: '12px 14px', fontSize: 16, fontWeight: 800, color: 'var(--danger)', borderColor: 'var(--danger)' }} onClick={() => setRecep(l, false)}>❌ Pas arrivé</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {lmPending.length === 0 && lmAttrAll.lines.some(l => kbRecepGet(lmDone, currentSite, l.id)) && (
+            <details style={{ fontSize: 13 }}>
+              <summary style={{ cursor: 'pointer', color: 'var(--ink-soft)', fontWeight: 600 }}>📦 Réception dernière minute faite · voir / modifier</summary>
+              {lmAttrAll.lines.map(l => { const a = kbRecepGet(lmDone, currentSite, l.id); return a ? (
+                <div key={l.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
+                  <span style={{ flex: 1 }}>{a.arrived ? '✅' : '❌'} {kbProdName(l.produit)} ×{l.total} — {a.by || '?'}</span>
+                  {!isClosed && <button className="btn-ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => resetRecep(l, a)}>↩ modifier</button>}
+                </div>) : null; })}
+            </details>
+          )}
+          {lmAttr.lines.length > 0 && lmPending.length === 0 && (() => {
             const nbTodo = Object.entries(lmAttr.byClient).reduce((t, [k, arr]) => t + arr.filter(x => !lmDone[kbLmDoneId(x.lmId, k)]).length, 0);
             // V10.37 — tout est rangé : le bandeau disparaît (petit lien discret pour revoir / corriger)
             if (nbTodo === 0) return (
@@ -7635,16 +7753,16 @@
                               ))}
                             </div>
                           )}
-                          {(o.removed || []).some(r => r._lmKo) && !kbAckOk(lmDone, 'ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo)) && (
+                          {kbKoRows(o, lmArrived).length > 0 && !kbAckOk(lmDone, 'ko', kbClientKey(o), kbKoRows(o, lmArrived)) && (
                             <div style={{marginTop:8,color:'#fff',fontWeight:700,fontSize:15,background:'#e65100',borderRadius:8,padding:'8px 10px'}}>
                               <div style={{fontSize:13,textTransform:'uppercase',letterSpacing:'.03em',marginBottom:4}}>❌ Rupture finalement (prévu en dernière minute) — non livré, non facturé</div>
-                              {(o.removed || []).filter(r => r._lmKo).map((p, k) => (
+                              {kbKoRows(o, lmArrived).map((p, k) => (
                                 <div key={'ko'+k} style={{display:'flex',alignItems:'center',gap:8,padding:'2px 0'}}>
                                   <span style={{background:'#fff',color:'#e65100',borderRadius:6,padding:'0 8px',fontWeight:700,fontSize:17}}>{Number(p.qty || p.quantity)||1}×</span>
                                   <span>{kbProdName(p.produit)}<KbReplTag p={p} /></span>
                                 </div>
                               ))}
-                              <KbAckBtn label="✅ C'est noté : pas donné au client" onClick={() => kbAckSet('ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo), true, session.name)} />
+                              <KbAckBtn label="✅ C'est noté : pas donné au client" onClick={() => kbAckSet('ko', kbClientKey(o), kbKoRows(o, lmArrived), true, session.name)} />
                             </div>
                           )}
                           {lmItems.length > 0 && !kbAckOk(lmDone, 'lm', kbClientKey(o), lmItems) && (
@@ -7716,7 +7834,7 @@
           )}
 
           {selectedClient && !dispatch && (Array.isArray(selectedClient.items)) && (
-            <ClientDetailV4 order={selectedClient} lmByCasier={lmByCasier} lmList={lmAttr.byClient[kbClientKey(selectedClient)] || []} acks={lmDone} session={session} onClose={() => setSelectedClient(null)} />
+            <ClientDetailV4 order={selectedClient} lmByCasier={lmByCasier} lmList={lmAttr.byClient[kbClientKey(selectedClient)] || []} lmArrived={lmArrived} acks={lmDone} session={session} onClose={() => setSelectedClient(null)} />
           )}
           {selectedClient && dispatch && (
             <DispatchModal
@@ -8084,6 +8202,7 @@
   order,
   lmByCasier,
   lmList,
+  lmArrived = [],
   acks,
   session,
   onClose
@@ -8674,7 +8793,7 @@
     items: o.frais,
     color: "var(--accent)"
   }), (() => {
-    const ko = (o.removed || []).filter(r => r._lmKo),
+    const ko = kbKoRows(o, lmArrived),
       a = ko.length ? kbAckOk(acks, 'ko', kbClientKey(o), ko) : null;
     return a ? React.createElement("div", {
       style: {
@@ -8685,7 +8804,7 @@
       txt: "rupture finalement notée (non facturée)",
       onUndo: () => kbAckSet('ko', kbClientKey(o), ko, false, session.name)
     })) : null;
-  })(), (o.removed || []).some(r => r._lmKo) && !kbAckOk(acks, 'ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo)) && React.createElement("div", {
+  })(), kbKoRows(o, lmArrived).length > 0 && !kbAckOk(acks, 'ko', kbClientKey(o), kbKoRows(o, lmArrived)) && React.createElement("div", {
     style: {
       marginBottom: 12,
       background: '#e65100',
@@ -8706,7 +8825,7 @@
       fontWeight: 600,
       marginBottom: 6
     }
-  }, "Prévu en dernière minute mais pas arrivé : non livré, non facturé."), (o.removed || []).filter(r => r._lmKo).map((p, i) => React.createElement("div", {
+  }, "Prévu en dernière minute mais pas arrivé : non livré, non facturé."), kbKoRows(o, lmArrived).map((p, i) => React.createElement("div", {
     key: i,
     style: {
       display: 'flex',
@@ -8729,7 +8848,7 @@
     p: p
   })))), React.createElement(KbAckBtn, {
     label: "✅ C'est noté : pas donné au client",
-    onClick: () => kbAckSet('ko', kbClientKey(o), (o.removed || []).filter(r => r._lmKo), true, session.name)
+    onClick: () => kbAckSet('ko', kbClientKey(o), kbKoRows(o, lmArrived), true, session.name)
   })), lm.length > 0 && kbAckOk(acks, 'lm', kbClientKey(o), lm) && React.createElement("div", {
     style: {
       marginBottom: 12
@@ -27561,7 +27680,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       });
       const setNdFait = async (keys, on, opts) => {
         // V12.16 — un 🟣 (produit pas là à la prépa) ne se coche plus « fait » sans confirmer qu'il est ARRIVÉ
-        if (on && !(opts && opts.confirmed)) { const pend = lmCertainPending(keys); if (pend.length) { setLmAsk({ keys, pend }); return; } }
+        // V12.18 — plus de question « arrivé ? » en prépa (le 🟣 arrive le lendemain) : réception confirmée en distrib, obligatoire
         const who = session.name || 'prépa';
         const before = ndDoneCount;
         try {
