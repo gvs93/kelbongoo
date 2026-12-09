@@ -825,7 +825,10 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.21';
+    const APP_VERSION = 'V12.23';
+    // V12.23 — (09/12/2026) Push › Mail clients : « 🧀 Acheteurs d'un produit » (demande Henry : ex. raclette fumée / nature partie
+    //   sans étiquette → prévenir ceux qui l'ont reçue). Choix du jour de distribution (+ jours d'avant), du/des produit(s) ;
+    //   seuls les clients qui l'ont dans leur commande (pas en manquant/retiré) ; mail exceptionnel en BCC via Freshdesk (même envoi serveur).
     // V12.21 — (09/12/2026) POSTES PARTAGÉS : « qui fait quoi » juste (demande Henry : tablettes passées sans changer de code →
     //   travail compté au mauvais nom). • Prépa / MU / distrib (pas master) : écran verrouillé après 3 min sans toucher
     //   (avant 1 h) ; pavé de code plein écran ; même code = on reprend, code d'un collègue = la session passe à son nom.
@@ -47735,12 +47738,34 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         body: "Bonjour,\n\nLe point de retrait{SITE} est exceptionnellement déplacé aujourd'hui. Merci de vous présenter au lieu indiqué sur place / par SMS.\n\nL'équipe Kelbongoo" },
       { id: 'fermeture', label: '🚫 Fermeture exceptionnelle', subject: 'Kelbongoo — fermeture exceptionnelle',
         body: "Bonjour,\n\nLe point de distribution{SITE} est exceptionnellement fermé aujourd'hui. Nous revenons vers vous pour le retrait de votre commande.\n\nMerci de votre compréhension,\nL'équipe Kelbongoo" },
+      { id: 'produit', label: '🧀 Info sur un produit (acheteurs)', subject: 'Kelbongoo — information sur {PRODUIT}',
+        body: "Bonjour,\n\nVous avez reçu {PRODUIT} dans votre commande du {JOUR}.\n\n[votre message]\n\nMerci de votre confiance,\nL'équipe Kelbongoo" },
       { id: 'prete', label: '✅ Commande prête', subject: 'Kelbongoo — votre commande est prête',
         body: "Bonjour,\n\nVotre commande est prête et vous attend au point de retrait habituel aux horaires d'ouverture.\n\nÀ très vite,\nL'équipe Kelbongoo" },
     ];
     // Mail groupé aux clients : copie cachée systématique à HG.
     const MAIL_BCC_SELF = 'hg@probon.fr';
     function kbMailDayLbl() { try { return new Date(activeDay() + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }); } catch (e) { return activeDay(); } }
+    // V12.23 — acheteurs d'un produit : clé produit + index (clients qui l'ont reçu, hors lignes retirées / manquantes)
+    function kbBuyKey(it) { return dispatchNorm((it && it.producteur || '') + '|' + (it && it.produit || '')); }
+    function kbBuyIndex(orders) {
+      const idx = {};
+      for (const o of (orders || [])) {
+        if (!o || !Array.isArray(o.items)) continue;
+        const gone = new Set((o.removed || []).map(kbBuyKey));
+        const seen = new Set();
+        for (const it of o.items) {
+          if (!it || !it.produit) continue;
+          const k = kbBuyKey(it);
+          if (seen.has(k)) continue;
+          if (gone.has(k) && !(Number(it.qty) > 0)) continue;
+          seen.add(k);
+          const e = idx[k] || (idx[k] = { key: k, produit: it.produit, producteur: it.producteur || '', orders: [] });
+          e.orders.push(o);
+        }
+      }
+      return idx;
+    }
     // V11.07 — choix de la distribution : du jour OU la suivante (lendemain, ou 1re date avec commandes dans les 3 jours)
     function ClientMailComposer({ session, orders: ordersActive, statusMap: statusActive }) {
       const showToast = React.useContext(ToastContext);
@@ -47753,7 +47778,18 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const statusMap = dayOrders === null ? statusActive : null;
       const dayLbl = (d) => { try { return new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }); } catch (e) { return d; } };
       const kbMailDayLbl = () => dayLbl(mday);
-      const [scope, setScope] = React.useState('all'); // 'all' | 'site'
+      const [scope, setScope] = React.useState('all'); // 'all' | 'site' | 'prod' (V12.23)
+      // V12.23 — acheteurs d'un produit : jours d'avant inclus, recherche, produits choisis
+      const [back, setBack] = React.useState(0);
+      const [pq, setPq] = React.useState('');
+      const [pSel, setPSel] = React.useState([]);
+      const [backOrders, setBackOrders] = React.useState([]);
+      React.useEffect(() => {
+        if (scope !== 'prod' || !back) { setBackOrders([]); return; }
+        let stop = false;
+        Promise.all(Array.from({ length: back }, (_, i) => kbDayOrders(addDays(mday, -(i + 1))))).then(ls => { if (!stop) setBackOrders([].concat(...ls)); });
+        return () => { stop = true; };
+      }, [scope, back, mday]);
       const [site, setSite] = React.useState('');
       const [subject, setSubject] = React.useState('');
       const [body, setBody] = React.useState('');
@@ -47770,9 +47806,25 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         return [...s].sort();
       }, [orders]);
 
+      const buyIdx = React.useMemo(() => scope === 'prod' ? kbBuyIndex([...(orders || []), ...backOrders]) : {}, [scope, orders, backOrders]);
+      const buyList = React.useMemo(() => {
+        const q = dispatchNorm(pq);
+        return Object.values(buyIdx).filter(e => pSel.includes(e.key) || (q.length >= 2 && dispatchNorm(e.produit + ' ' + e.producteur).includes(q)))
+          .sort((a, b) => (pSel.includes(b.key) - pSel.includes(a.key)) || a.produit.localeCompare(b.produit)).slice(0, 40);
+      }, [buyIdx, pq, pSel]);
+      const togglePSel = (k) => setPSel(prev => prev.includes(k) ? prev.filter(x => x !== k) : [...prev, k]);
+      const selNames = pSel.map(k => buyIdx[k] && buyIdx[k].produit).filter(Boolean);
       // Emails uniques selon le périmètre (+ ignore passés si coché)
       const emails = React.useMemo(() => {
         const set = new Set();
+        if (scope === 'prod') {
+          for (const k of pSel) for (const o of ((buyIdx[k] && buyIdx[k].orders) || [])) {
+            if (site && o.site !== site) continue;
+            const e = (o.email || '').trim();
+            if (e && e.includes('@')) set.add(e.toLowerCase());
+          }
+          return [...set];
+        }
         for (const o of (orders || [])) {
           if (scope === 'site' && o.site !== site) continue;
           if (ignorePassed && statusMap && statusMap[o.orderId]?.passed) continue;
@@ -47780,16 +47832,17 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           if (e && e.includes('@')) set.add(e.toLowerCase());
         }
         return [...set];
-      }, [orders, scope, site, ignorePassed, statusMap]);
+      }, [orders, scope, site, ignorePassed, statusMap, pSel, buyIdx]);
 
       const applyTemplate = (t) => {
         const siteTxt = (scope === 'site' && site) ? ` de ${siteLabel(site)}` : '';
-        setSubject(t.subject);
-        setBody(t.body.replace(/\{SITE\}/g, siteTxt));
+        const prodTxt = selNames.length ? selNames.join(', ') : '[produit]';
+        setSubject(t.subject.replace(/\{PRODUIT\}/g, prodTxt));
+        setBody(t.body.replace(/\{SITE\}/g, siteTxt).replace(/\{PRODUIT\}/g, prodTxt).replace(/\{JOUR\}/g, kbMailDayLbl()));
       };
 
       // Toute modif du périmètre / du message annule une reprise en attente
-      React.useEffect(() => { setResume(null); }, [scope, site, ignorePassed, subject, body, mday]);
+      React.useEffect(() => { setResume(null); }, [scope, site, ignorePassed, subject, body, mday, pSel, back]);
 
       const MAIL_BATCH_SIZE = 40;
       const sendBatch = async (list, withBccSelf) => {
@@ -47808,6 +47861,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
       const send = async () => {
         if (scope === 'site' && !site) { showToast('Choisis un local'); return; }
+        if (scope === 'prod' && !pSel.length) { showToast('Choisis au moins un produit'); return; }
         const list = resume ? resume.remaining : emails;
         const alreadySent = resume ? resume.sent : 0;
         if (list.length === 0) { showToast('Aucun client avec email dans ce périmètre'); return; }
@@ -47815,6 +47869,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         const lots = Math.ceil(list.length / MAIL_BATCH_SIZE);
         const msg = resume
           ? `Reprendre l'envoi : ${list.length} client(s) restant(s), ${lots} lot(s) de ${MAIL_BATCH_SIZE} max ?`
+          : scope === 'prod' ? `Envoyer ce mail EXCEPTIONNEL aux ${list.length} acheteur(s) de : ${selNames.join(', ')}\n(distribution du ${kbMailDayLbl()}${back ? ` + ${back} jour(s) avant` : ''}${site ? ', ' + siteLabel(site) : ''}) en copie cachée (BCC) ?\n${lots} lot(s) de ${MAIL_BATCH_SIZE} max.`
           : `Envoyer ce mail à ${list.length} client(s) de la distribution du ${kbMailDayLbl()} en copie cachée (BCC) ?${mday !== todayKey() ? '\n\n📅 Distribution du LENDEMAIN (pas aujourd\'hui).' : ''}\n${lots} lot(s) de ${MAIL_BATCH_SIZE} max.`; // V10.80
         if (!confirm(msg)) return;
         setBusy(true);
@@ -47855,18 +47910,44 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           <div className="filter-row" style={{marginBottom:0}}>
             <div className={`chip ${scope==='all'?'selected':''}`} onClick={()=>setScope('all')}>Tous ({(orders||[]).length} cmd)</div>
             <div className={`chip ${scope==='site'?'selected':''}`} onClick={()=>setScope('site')}>Par local</div>
+            <div className={`chip ${scope==='prod'?'selected':''}`} onClick={()=>{ setScope('prod'); setSite(''); }}>🧀 Acheteurs d'un produit</div>
           </div>
+          {scope === 'prod' && (
+            <div style={{display:'flex',flexDirection:'column',gap:8,padding:10,border:'2px solid #6a1b9a',borderRadius:10,background:'#f8f1fb'}}>
+              <div style={{fontSize:13,fontWeight:700,color:'#4a148c'}}>Mail exceptionnel aux clients qui ont REÇU ce(s) produit(s) — pas ceux en manquant / retiré.</div>
+              <label style={{fontSize:13,display:'flex',alignItems:'center',gap:6,flexWrap:'wrap'}}>Inclure aussi les distributions des
+                <select value={back} onChange={e=>setBack(Number(e.target.value)||0)} style={{width:'auto',fontSize:14,padding:4}}>
+                  {[0,1,2,3,4,5,6].map(n => <option key={n} value={n}>{n === 0 ? '0 jour (seulement ce jour)' : `${n} jour(s) d'avant`}</option>)}
+                </select></label>
+              <select value={site} onChange={e=>setSite(e.target.value)} style={{width:'100%',fontSize:14,padding:6}}>
+                <option value="">Tous les lieux</option>
+                {sitesOfDay.map(s => <option key={s} value={s}>{siteLabel(s)}</option>)}
+              </select>
+              <input value={pq} onChange={e=>setPq(e.target.value)} placeholder="🔎 Chercher un produit (ex. raclette)…" style={{width:'100%',fontSize:15,padding:8}} />
+              {pq.trim().length > 0 && pq.trim().length < 2 && <div style={{fontSize:12,color:'var(--ink-mute)'}}>Tape au moins 2 lettres.</div>}
+              <div style={{maxHeight:240,overflowY:'auto',display:'flex',flexDirection:'column',gap:4}}>
+                {buyList.map(e => { const on = pSel.includes(e.key); const n = new Set(e.orders.filter(o => !site || o.site === site).map(o => (o.email || o.orderId || '').toLowerCase())).size; return (
+                  <label key={e.key} style={{display:'flex',alignItems:'center',gap:8,padding:'6px 8px',borderRadius:8,background:on?'#e1bee7':'#fff',border:'1px solid #ce93d8',cursor:'pointer'}}>
+                    <input type="checkbox" checked={on} onChange={()=>togglePSel(e.key)} style={{width:'auto'}} />
+                    <span style={{flex:1,minWidth:0}}><b>{e.produit}</b>{e.producteur ? <span style={{color:'var(--ink-mute)',fontSize:12}}> · {e.producteur}</span> : null}</span>
+                    <span style={{fontSize:12,fontWeight:700,whiteSpace:'nowrap'}}>{n} client{n>1?'s':''}</span>
+                  </label>); })}
+                {pq.trim().length >= 2 && !buyList.length && <div style={{fontSize:13,color:'var(--ink-mute)'}}>Aucun produit trouvé dans ces commandes.</div>}
+              </div>
+              {selNames.length > 0 && <div style={{fontSize:13}}>Choisi(s) : <b>{selNames.join(', ')}</b></div>}
+            </div>
+          )}
           {scope === 'site' && (
             <select value={site} onChange={e=>setSite(e.target.value)} style={{width:'100%',fontSize:15,padding:'8px'}}>
               <option value="">— Choisir un local ({sitesOfDay.length}) —</option>
               {sitesOfDay.map(s => <option key={s} value={s}>{siteLabel(s)}</option>)}
             </select>
           )}
-          <label style={{fontSize:12,display:'flex',alignItems:'center',gap:6,marginBottom:8}}>
+          {scope !== 'prod' && <label style={{fontSize:12,display:'flex',alignItems:'center',gap:6,marginBottom:8}}>
             <input type="checkbox" checked={ignorePassed} onChange={e=>setIgnorePassed(e.target.checked)} style={{width:'auto'}} />
             Ignorer les clients passés ce jour
-          </label>
-          <div style={{fontSize:12,color: emails.length? 'var(--accent)':'var(--ink-mute)'}}>{emails.length} destinataire(s) avec email{scope==='site'&&!site?' — choisis un local':''}</div>
+          </label>}
+          <div style={{fontSize:12,color: emails.length? 'var(--accent)':'var(--ink-mute)'}}>{emails.length} destinataire(s) avec email{scope==='site'&&!site?' — choisis un local':''}{scope==='prod'&&!pSel.length?' — choisis un produit':''}</div>
           <div>
             <label style={{fontSize:12,fontWeight:600,display:'block',marginBottom:4}}>📋 Modèle préenregistré (modifiable)</label>
             <div style={{display:'flex',gap:6,flexWrap:'wrap'}}>

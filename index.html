@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.21) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.23) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.21';
+const APP_VERSION = 'V12.23';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -107188,6 +107188,11 @@ const CLIENT_MAIL_TEMPLATES = [{
   subject: 'Kelbongoo — fermeture exceptionnelle',
   body: "Bonjour,\n\nLe point de distribution{SITE} est exceptionnellement fermé aujourd'hui. Nous revenons vers vous pour le retrait de votre commande.\n\nMerci de votre compréhension,\nL'équipe Kelbongoo"
 }, {
+  id: 'produit',
+  label: '🧀 Info sur un produit (acheteurs)',
+  subject: 'Kelbongoo — information sur {PRODUIT}',
+  body: "Bonjour,\n\nVous avez reçu {PRODUIT} dans votre commande du {JOUR}.\n\n[votre message]\n\nMerci de votre confiance,\nL'équipe Kelbongoo"
+}, {
   id: 'prete',
   label: '✅ Commande prête',
   subject: 'Kelbongoo — votre commande est prête',
@@ -107204,6 +107209,32 @@ function kbMailDayLbl() {
   } catch (e) {
     return activeDay();
   }
+}
+function kbBuyKey(it) {
+  return dispatchNorm((it && it.producteur || '') + '|' + (it && it.produit || ''));
+}
+function kbBuyIndex(orders) {
+  const idx = {};
+  for (const o of orders || []) {
+    if (!o || !Array.isArray(o.items)) continue;
+    const gone = new Set((o.removed || []).map(kbBuyKey));
+    const seen = new Set();
+    for (const it of o.items) {
+      if (!it || !it.produit) continue;
+      const k = kbBuyKey(it);
+      if (seen.has(k)) continue;
+      if (gone.has(k) && !(Number(it.qty) > 0)) continue;
+      seen.add(k);
+      const e = idx[k] || (idx[k] = {
+        key: k,
+        produit: it.produit,
+        producteur: it.producteur || '',
+        orders: []
+      });
+      e.orders.push(o);
+    }
+  }
+  return idx;
 }
 function ClientMailComposer({
   session,
@@ -107260,6 +107291,25 @@ function ClientMailComposer({
   };
   const kbMailDayLbl = () => dayLbl(mday);
   const [scope, setScope] = React.useState('all');
+  const [back, setBack] = React.useState(0);
+  const [pq, setPq] = React.useState('');
+  const [pSel, setPSel] = React.useState([]);
+  const [backOrders, setBackOrders] = React.useState([]);
+  React.useEffect(() => {
+    if (scope !== 'prod' || !back) {
+      setBackOrders([]);
+      return;
+    }
+    let stop = false;
+    Promise.all(Array.from({
+      length: back
+    }, (_, i) => kbDayOrders(addDays(mday, -(i + 1))))).then(ls => {
+      if (!stop) setBackOrders([].concat(...ls));
+    });
+    return () => {
+      stop = true;
+    };
+  }, [scope, back, mday]);
   const [site, setSite] = React.useState('');
   const [subject, setSubject] = React.useState('');
   const [body, setBody] = React.useState('');
@@ -107272,8 +107322,23 @@ function ClientMailComposer({
     for (const o of orders || []) if (o.site) s.add(o.site);
     return [...s].sort();
   }, [orders]);
+  const buyIdx = React.useMemo(() => scope === 'prod' ? kbBuyIndex([...(orders || []), ...backOrders]) : {}, [scope, orders, backOrders]);
+  const buyList = React.useMemo(() => {
+    const q = dispatchNorm(pq);
+    return Object.values(buyIdx).filter(e => pSel.includes(e.key) || q.length >= 2 && dispatchNorm(e.produit + ' ' + e.producteur).includes(q)).sort((a, b) => pSel.includes(b.key) - pSel.includes(a.key) || a.produit.localeCompare(b.produit)).slice(0, 40);
+  }, [buyIdx, pq, pSel]);
+  const togglePSel = k => setPSel(prev => prev.includes(k) ? prev.filter(x => x !== k) : [...prev, k]);
+  const selNames = pSel.map(k => buyIdx[k] && buyIdx[k].produit).filter(Boolean);
   const emails = React.useMemo(() => {
     const set = new Set();
+    if (scope === 'prod') {
+      for (const k of pSel) for (const o of buyIdx[k] && buyIdx[k].orders || []) {
+        if (site && o.site !== site) continue;
+        const e = (o.email || '').trim();
+        if (e && e.includes('@')) set.add(e.toLowerCase());
+      }
+      return [...set];
+    }
     for (const o of orders || []) {
       if (scope === 'site' && o.site !== site) continue;
       if (ignorePassed && statusMap && statusMap[o.orderId]?.passed) continue;
@@ -107281,15 +107346,16 @@ function ClientMailComposer({
       if (e && e.includes('@')) set.add(e.toLowerCase());
     }
     return [...set];
-  }, [orders, scope, site, ignorePassed, statusMap]);
+  }, [orders, scope, site, ignorePassed, statusMap, pSel, buyIdx]);
   const applyTemplate = t => {
     const siteTxt = scope === 'site' && site ? ` de ${siteLabel(site)}` : '';
-    setSubject(t.subject);
-    setBody(t.body.replace(/\{SITE\}/g, siteTxt));
+    const prodTxt = selNames.length ? selNames.join(', ') : '[produit]';
+    setSubject(t.subject.replace(/\{PRODUIT\}/g, prodTxt));
+    setBody(t.body.replace(/\{SITE\}/g, siteTxt).replace(/\{PRODUIT\}/g, prodTxt).replace(/\{JOUR\}/g, kbMailDayLbl()));
   };
   React.useEffect(() => {
     setResume(null);
-  }, [scope, site, ignorePassed, subject, body, mday]);
+  }, [scope, site, ignorePassed, subject, body, mday, pSel, back]);
   const MAIL_BATCH_SIZE = 40;
   const sendBatch = async (list, withBccSelf) => {
     let last = null;
@@ -107317,6 +107383,10 @@ function ClientMailComposer({
       showToast('Choisis un local');
       return;
     }
+    if (scope === 'prod' && !pSel.length) {
+      showToast('Choisis au moins un produit');
+      return;
+    }
     const list = resume ? resume.remaining : emails;
     const alreadySent = resume ? resume.sent : 0;
     if (list.length === 0) {
@@ -107328,7 +107398,7 @@ function ClientMailComposer({
       return;
     }
     const lots = Math.ceil(list.length / MAIL_BATCH_SIZE);
-    const msg = resume ? `Reprendre l'envoi : ${list.length} client(s) restant(s), ${lots} lot(s) de ${MAIL_BATCH_SIZE} max ?` : `Envoyer ce mail à ${list.length} client(s) de la distribution du ${kbMailDayLbl()} en copie cachée (BCC) ?${mday !== todayKey() ? '\n\n📅 Distribution du LENDEMAIN (pas aujourd\'hui).' : ''}\n${lots} lot(s) de ${MAIL_BATCH_SIZE} max.`;
+    const msg = resume ? `Reprendre l'envoi : ${list.length} client(s) restant(s), ${lots} lot(s) de ${MAIL_BATCH_SIZE} max ?` : scope === 'prod' ? `Envoyer ce mail EXCEPTIONNEL aux ${list.length} acheteur(s) de : ${selNames.join(', ')}\n(distribution du ${kbMailDayLbl()}${back ? ` + ${back} jour(s) avant` : ''}${site ? ', ' + siteLabel(site) : ''}) en copie cachée (BCC) ?\n${lots} lot(s) de ${MAIL_BATCH_SIZE} max.` : `Envoyer ce mail à ${list.length} client(s) de la distribution du ${kbMailDayLbl()} en copie cachée (BCC) ?${mday !== todayKey() ? '\n\n📅 Distribution du LENDEMAIN (pas aujourd\'hui).' : ''}\n${lots} lot(s) de ${MAIL_BATCH_SIZE} max.`;
     if (!confirm(msg)) return;
     setBusy(true);
     let sent = 0;
@@ -107421,7 +107491,131 @@ function ClientMailComposer({
   }, "Tous (", (orders || []).length, " cmd)"), React.createElement("div", {
     className: `chip ${scope === 'site' ? 'selected' : ''}`,
     onClick: () => setScope('site')
-  }, "Par local")), scope === 'site' && React.createElement("select", {
+  }, "Par local"), React.createElement("div", {
+    className: `chip ${scope === 'prod' ? 'selected' : ''}`,
+    onClick: () => {
+      setScope('prod');
+      setSite('');
+    }
+  }, "\uD83E\uDDC0 Acheteurs d'un produit")), scope === 'prod' && React.createElement("div", {
+    style: {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 8,
+      padding: 10,
+      border: '2px solid #6a1b9a',
+      borderRadius: 10,
+      background: '#f8f1fb'
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 13,
+      fontWeight: 700,
+      color: '#4a148c'
+    }
+  }, "Mail exceptionnel aux clients qui ont RE\xC7U ce(s) produit(s) \u2014 pas ceux en manquant / retir\xE9."), React.createElement("label", {
+    style: {
+      fontSize: 13,
+      display: 'flex',
+      alignItems: 'center',
+      gap: 6,
+      flexWrap: 'wrap'
+    }
+  }, "Inclure aussi les distributions des", React.createElement("select", {
+    value: back,
+    onChange: e => setBack(Number(e.target.value) || 0),
+    style: {
+      width: 'auto',
+      fontSize: 14,
+      padding: 4
+    }
+  }, [0, 1, 2, 3, 4, 5, 6].map(n => React.createElement("option", {
+    key: n,
+    value: n
+  }, n === 0 ? '0 jour (seulement ce jour)' : `${n} jour(s) d'avant`)))), React.createElement("select", {
+    value: site,
+    onChange: e => setSite(e.target.value),
+    style: {
+      width: '100%',
+      fontSize: 14,
+      padding: 6
+    }
+  }, React.createElement("option", {
+    value: ""
+  }, "Tous les lieux"), sitesOfDay.map(s => React.createElement("option", {
+    key: s,
+    value: s
+  }, siteLabel(s)))), React.createElement("input", {
+    value: pq,
+    onChange: e => setPq(e.target.value),
+    placeholder: "\uD83D\uDD0E Chercher un produit (ex. raclette)\u2026",
+    style: {
+      width: '100%',
+      fontSize: 15,
+      padding: 8
+    }
+  }), pq.trim().length > 0 && pq.trim().length < 2 && React.createElement("div", {
+    style: {
+      fontSize: 12,
+      color: 'var(--ink-mute)'
+    }
+  }, "Tape au moins 2 lettres."), React.createElement("div", {
+    style: {
+      maxHeight: 240,
+      overflowY: 'auto',
+      display: 'flex',
+      flexDirection: 'column',
+      gap: 4
+    }
+  }, buyList.map(e => {
+    const on = pSel.includes(e.key);
+    const n = new Set(e.orders.filter(o => !site || o.site === site).map(o => (o.email || o.orderId || '').toLowerCase())).size;
+    return React.createElement("label", {
+      key: e.key,
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        padding: '6px 8px',
+        borderRadius: 8,
+        background: on ? '#e1bee7' : '#fff',
+        border: '1px solid #ce93d8',
+        cursor: 'pointer'
+      }
+    }, React.createElement("input", {
+      type: "checkbox",
+      checked: on,
+      onChange: () => togglePSel(e.key),
+      style: {
+        width: 'auto'
+      }
+    }), React.createElement("span", {
+      style: {
+        flex: 1,
+        minWidth: 0
+      }
+    }, React.createElement("b", null, e.produit), e.producteur ? React.createElement("span", {
+      style: {
+        color: 'var(--ink-mute)',
+        fontSize: 12
+      }
+    }, " \xB7 ", e.producteur) : null), React.createElement("span", {
+      style: {
+        fontSize: 12,
+        fontWeight: 700,
+        whiteSpace: 'nowrap'
+      }
+    }, n, " client", n > 1 ? 's' : ''));
+  }), pq.trim().length >= 2 && !buyList.length && React.createElement("div", {
+    style: {
+      fontSize: 13,
+      color: 'var(--ink-mute)'
+    }
+  }, "Aucun produit trouv\xE9 dans ces commandes.")), selNames.length > 0 && React.createElement("div", {
+    style: {
+      fontSize: 13
+    }
+  }, "Choisi(s) : ", React.createElement("b", null, selNames.join(', ')))), scope === 'site' && React.createElement("select", {
     value: site,
     onChange: e => setSite(e.target.value),
     style: {
@@ -107434,7 +107628,7 @@ function ClientMailComposer({
   }, "\u2014 Choisir un local (", sitesOfDay.length, ") \u2014"), sitesOfDay.map(s => React.createElement("option", {
     key: s,
     value: s
-  }, siteLabel(s)))), React.createElement("label", {
+  }, siteLabel(s)))), scope !== 'prod' && React.createElement("label", {
     style: {
       fontSize: 12,
       display: 'flex',
@@ -107454,7 +107648,7 @@ function ClientMailComposer({
       fontSize: 12,
       color: emails.length ? 'var(--accent)' : 'var(--ink-mute)'
     }
-  }, emails.length, " destinataire(s) avec email", scope === 'site' && !site ? ' — choisis un local' : ''), React.createElement("div", null, React.createElement("label", {
+  }, emails.length, " destinataire(s) avec email", scope === 'site' && !site ? ' — choisis un local' : '', scope === 'prod' && !pSel.length ? ' — choisis un produit' : ''), React.createElement("div", null, React.createElement("label", {
     style: {
       fontSize: 12,
       fontWeight: 600,
