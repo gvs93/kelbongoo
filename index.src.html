@@ -791,6 +791,7 @@
     // V9.43 : déconnexion auto après 60 min sans interaction (comme l'appli réception).
     const INACTIVITY_MS = 60 * 60 * 1000; // 60 min
     const KB_IDLE_LOCK_MS = 3 * 60 * 1000; // V12.21 — prépa/distrib : verrou après 3 min sans toucher (postes partagés ; V10.89 : 1 h)
+    const KB_IDLE_CODE_MS = 30 * 60 * 1000; // V12.27 — avant 30 min sans activité : on touche juste son prénom ; après : code personnel
     const PREPARATEURS = ['Robin', 'Diana', 'Mamadou', 'Hamidou', 'Tom', 'Norman', 'Marjorie'];
     const SITES = ["BAR","BIC","BOR","CES","CHA","DOM","FOR","LIL","NCA","NCC","PAD","PDC","PDP","ROB","ROM","STB","TOL"];
     // Nom long de chaque local — pour les mails CLIENTS (le code court "PDP" est incompréhensible
@@ -825,7 +826,12 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.26';
+    const APP_VERSION = 'V12.27';
+    // V12.27 — (09/12/2026) VERROU PRÉPA / DISTRIB plus simple (demande Henry : « toutes les 3 min mettre son code c'est compliqué »).
+    //   • 3 min sans toucher → écran « C'est toujours toi ? » : un seul toucher sur son prénom, sans code.
+    //   • Code personnel redemandé seulement après 30 min sans activité (compté depuis le dernier toucher, même tablette en veille).
+    //   • « Pas moi » → pavé de code : la tablette passe au nom du collègue (inchangé).
+    //   • Clôtures, retours PDP, « déposé à PDP » : code toujours demandé (inchangé). Jeton de connexion inchangé (aucun droit en plus).
     // V12.26 — (09/12/2026) Liste casier : quantité COMMANDÉE (ex. Huîtres 2×) avec « 🟣 dont 1 en dernière minute · 1 déjà au casier »
     //   au lieu de la seule part posée (1×) — kbLmMergeView + badge dans KbReplTag.
     // V12.25 — (09/12/2026) DERNIÈRE MINUTE + « ➕ Rajouter » : un produit rajouté en distrib (distribfix restore) avant la
@@ -5434,7 +5440,18 @@
     // ============================================================
     // V10.02 (+) — écran de verrouillage après 10 min d'inactivité (prépa / distrib). L'écran en dessous reste tel quel.
     // V12.21 — pavé de code plein écran : verrou (3 min), « Changer de personne », ou action qui engage quelqu'un (reason).
-    function KbIdleLockOverlay({ session, onUnlock, onLogout, reason, onCancel }) {
+    // V12.27 — idleSince (ms) fourni = verrou d'inactivité : avant KB_IDLE_CODE_MS, écran « C'est toujours toi ? » (un toucher) ;
+    //   après, ou « Pas moi », pavé de code.
+    function KbIdleLockOverlay({ session, onUnlock, onLogout, reason, onCancel, idleSince, onQuick }) {
+      const quickOk = () => !!onQuick && !reason && idleSince != null && (Date.now() - idleSince) < KB_IDLE_CODE_MS;
+      const [pad, setPad] = React.useState(() => !quickOk());
+      const [notMe, setNotMe] = React.useState(false);
+      React.useEffect(() => {
+        if (pad) return;
+        const t = setInterval(() => { if (!quickOk()) setPad(true); }, 10000);
+        return () => clearInterval(t);
+      }, [pad]);
+      const quickYes = () => { if (quickOk()) onQuick(); else setPad(true); };
       const [code, setCode] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [err, setErr] = React.useState('');
@@ -5452,20 +5469,38 @@
         } catch (e) { setBusy(false); setCode(''); setErr(kbErrMsg(e)); }
       };
       React.useEffect(() => {
-        const onKey = (e) => { if (busy) return; if (/^[0-9]$/.test(e.key)) setCode(v => (v + e.key).slice(0, 12)); else if (e.key === 'Backspace') setCode(v => v.slice(0, -1)); else if (e.key === 'Enter') submit(); else if (e.key === 'Escape' && onCancel) onCancel(); };
+        const onKey = (e) => { if (busy) return; if (/^[0-9]$/.test(e.key)) { setPad(true); setCode(v => (v + e.key).slice(0, 12)); } else if (e.key === 'Backspace') setCode(v => v.slice(0, -1)); else if (e.key === 'Enter') submit(); else if (e.key === 'Escape' && onCancel) onCancel(); };
         window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey);
       });
       const sw = reason === 'switch', act = reason && !sw;
       const col = kbWhoColor(session.name);
       const key = (k) => ({ width: '100%', height: 64, fontSize: 28, fontWeight: 800, borderRadius: 14, border: '2px solid #cfd8dc', background: k === 'ok' ? '#2e7d32' : '#fff', color: k === 'ok' ? '#fff' : '#111' });
       const press = (k) => { if (busy) return; setErr(''); if (k === 'del') setCode(v => v.slice(0, -1)); else if (k === 'ok') submit(); else setCode(v => (v + k).slice(0, 12)); };
+      const first = String(session.name || '').split(' ')[0] || session.name || '—';
+      if (!pad) return (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(20,30,20,.94)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+          <div style={{ background: '#fff', borderRadius: 20, padding: '20px 16px', width: '100%', maxWidth: 380, textAlign: 'center', boxShadow: '0 10px 40px rgba(0,0,0,.4)' }}>
+            <div style={{ fontSize: 22, fontWeight: 800 }}>C'est toujours toi ?</div>
+            <div style={{ fontSize: 14, color: 'var(--ink-soft)', margin: '4px 0 14px' }}>Touche ton prénom pour continuer.</div>
+            <button type="button" onClick={quickYes}
+              style={{ width: '100%', minHeight: 110, fontSize: 34, fontWeight: 800, borderRadius: 18, border: 'none', background: col, color: '#fff', boxShadow: '0 4px 14px rgba(0,0,0,.25)' }}>
+              👤 {first}
+            </button>
+            <button type="button" onClick={() => { setNotMe(true); setPad(true); }}
+              style={{ width: '100%', height: 60, marginTop: 14, fontSize: 19, fontWeight: 700, borderRadius: 14, border: '2px solid #cfd8dc', background: '#fff', color: '#111' }}>
+              Pas moi → taper mon code
+            </button>
+            <button className="btn-ghost btn-block" onClick={onLogout} style={{ marginTop: 8, fontSize: 13 }}>Se déconnecter</button>
+          </div>
+        </div>
+      );
       return (
         <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(20,30,20,.94)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
           <div style={{ background: '#fff', borderRadius: 20, padding: '18px 16px', width: '100%', maxWidth: 380, textAlign: 'center', boxShadow: '0 10px 40px rgba(0,0,0,.4)' }}>
             <div style={{ fontSize: 40, lineHeight: 1 }}>{act ? '✋' : sw ? '👤' : '🔒'}</div>
             <div style={{ fontSize: 21, fontWeight: 800, marginTop: 4 }}>{act ? 'C\'est qui ?' : sw ? 'Changer de personne' : 'Qui est là ?'}</div>
             <div style={{ fontSize: 14, color: 'var(--ink-soft)', margin: '4px 0 8px', lineHeight: 1.35 }}>
-              {act ? <><b>{reason}</b> : tape TON code, c'est ton nom qui sera noté.</> : sw ? 'Tape ton code : la tablette passe à ton nom.' : '3 min sans toucher l\'écran. Tape TON code pour continuer.'}
+              {act ? <><b>{reason}</b> : tape TON code, c'est ton nom qui sera noté.</> : (sw || notMe) ? 'Tape ton code : la tablette passe à ton nom.' : '30 min sans activité. Tape TON code pour continuer.'}
               <span style={{ display: 'block', marginTop: 4 }}>Connecté : <b style={{ color: col }}>{session.name}</b>{session.role === 'distrib' && session.site ? ` · ${session.site}` : ''}</span>
             </div>
             <div style={{ fontSize: 30, letterSpacing: 10, minHeight: 44, fontWeight: 800, border: '2px solid var(--line)', borderRadius: 12, padding: '4px 0', marginBottom: 8 }}>{'•'.repeat(code.length) || <span style={{ fontSize: 15, letterSpacing: 0, color: 'var(--ink-mute)', fontWeight: 600 }}>code personnel</span>}</div>
@@ -5474,6 +5509,7 @@
               {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok'].map(k => (
                 <button key={k} type="button" disabled={busy} onClick={() => press(k)} style={key(k)}>{k === 'del' ? '⌫' : k === 'ok' ? (busy ? '…' : '✓') : k}</button>))}
             </div>
+            {notMe && quickOk() && <button className="btn-ghost btn-block" onClick={() => { setNotMe(false); setPad(false); setCode(''); setErr(''); }} style={{ marginTop: 8, fontSize: 15 }}>← Retour</button>}
             {onCancel
               ? <button className="btn-ghost btn-block" onClick={onCancel} style={{ marginTop: 8, fontSize: 15 }}>Annuler</button>
               : <button className="btn-ghost btn-block" onClick={onLogout} style={{ marginTop: 8, fontSize: 13 }}>Se déconnecter</button>}
@@ -49097,22 +49133,30 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
       //   Même code → on reprend ; code d'un collègue → la session passe à son nom (traçabilité « qui a fait quoi »).
       //   Pas sur le poste synchro ancien site ni pour le master (même en vue prépa/distrib).
       const staffRole = session && !session.isMaster && (session.role === 'prep' || session.role === 'distrib') ? session.role : null;
+      // V12.27 — lastActRef = dernier vrai toucher (les touchers sur l'écran de verrou ne comptent pas) → code après 30 min.
+      const lastActRef = React.useRef(Date.now());
+      const lockedRef = React.useRef(false);
+      const idleResetRef = React.useRef(() => {});
       React.useEffect(() => {
+        lockedRef.current = false;
         if (!staffRole) { setIdleLock(false); return; }
         let timer = null;
-        const reset = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => { if (window.__kbSyncPoste) return reset(); setIdleLock(true); }, KB_IDLE_LOCK_MS); };
+        const reset = () => { if (lockedRef.current) return; lastActRef.current = Date.now(); if (timer) clearTimeout(timer); timer = setTimeout(() => { if (window.__kbSyncPoste) return reset(); lockedRef.current = true; setIdleLock(true); }, KB_IDLE_LOCK_MS); };
+        idleResetRef.current = reset;
         const evs = ['mousedown', 'keydown', 'touchstart', 'click', 'scroll'];
         evs.forEach(e => window.addEventListener(e, reset, { passive: true }));
         reset();
         return () => { if (timer) clearTimeout(timer); evs.forEach(e => window.removeEventListener(e, reset)); };
       }, [staffRole]);
       const unlockIdle = (r) => {
+        lockedRef.current = false;
         setIdleLock(false);
         if (r && r.name && r.name !== session.name) {
           const upd = { ...session, name: r.name, uid: r.uid || session.uid, confirmedAt: new Date().toISOString(), lastSeen: new Date().toISOString() };
           try { localStorage.setItem('kb_session_v3', JSON.stringify(upd)); } catch (e) {}
           setSession(upd);
         }
+        idleResetRef.current(); // V12.27 — on repart pour 3 min
       };
       // V12.21 — code redemandé (« Changer de personne » ou action qui engage quelqu'un) : même écran que le verrou
       const [whoAsk, setWhoAsk] = React.useState(null); // { reason, resolve }
@@ -49333,7 +49377,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
       // Overlays plein écran, priorité : confirmation prénom → push → relance bloquante
       const overlay = (() => {
         if (whoAsk && session && !session.isMaster) return <KbIdleLockOverlay key="who" session={session} reason={whoAsk.reason} onUnlock={whoDone} onCancel={whoCancel} onLogout={() => { whoCancel(); handleLogout(); }} />;
-        if (idleLock && staffRole) return <KbIdleLockOverlay session={session} onUnlock={unlockIdle} onLogout={() => { setIdleLock(false); handleLogout(); }} />;
+        if (idleLock && staffRole) return <KbIdleLockOverlay session={session} idleSince={lastActRef.current} onQuick={() => unlockIdle(null)} onUnlock={unlockIdle} onLogout={() => { lockedRef.current = false; setIdleLock(false); handleLogout(); }} />;
         if (confirmName) {
           return <ConfirmNameOverlay session={session} onYes={confirmIdentityYes} onNo={confirmIdentityNo} />;
         }
