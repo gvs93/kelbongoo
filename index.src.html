@@ -825,7 +825,10 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.24';
+    const APP_VERSION = 'V12.25';
+    // V12.25 — (09/12/2026) DERNIÈRE MINUTE + « ➕ Rajouter » : un produit rajouté en distrib (distribfix restore) avant la
+    //   réception n'était plus une rupture → aucun client trouvé → fenêtre « combien arrivés ? » bloquée à 0 / 0 (BOR raclettes).
+    //   Désormais le client rajouté compte dans la dernière minute (marqué « déjà rajouté »), sans 2e facturation (pas de lmadd).
     // V12.24 — (09/12/2026) DERNIÈRE MINUTE 🟣 : seuls les articles PAS ENCORE POSÉS partent en dernière minute.
     //   Bug STB huîtres (Marie Taquet) : 1 huître posée au casier 23 à 11h16, produit passé en 🟣 à 14h27 → la distrib
     //   demandait de donner les 2 (compteur « posé » pc| ignoré). Désormais : posé (pc| / partiel / done) = reste au
@@ -2362,14 +2365,14 @@
         const line = { id: l.id, produit: l.produit, producteur: l.producteur || '', productId: l.productId || '', total };
         lines.push(line);
         const cands = (clients || []).map(o => {
-          const rows = [...(o.removed || []), ...(o.items || []).filter(it => it._lm)].filter(r => kbLmMatch(line, r));
-          const need = rows.reduce((t, r) => t + (Number(r.qty || r.quantity) || 1), 0);
+          const rows = [...(o.removed || []), ...(o.items || []).filter(it => it._lm || it._restored)].filter(r => kbLmMatch(line, r)); // V12.25 (+) _restored
+          const need = rows.reduce((t, r) => t + (r._restoredN != null ? Number(r._restoredN) : (Number(r.qty || r.quantity) || 1)), 0); // V12.25
           // V12.07 — ID produit pris dans la COMMANDE du client (export Mongo : producerproduct_id), pas dans la ligne de
           //   dernière minute (manquant saisi à la main / PDF = nom seul → ID vide → « sans ID produit » au report du soir).
           //   Plusieurs ID différents → on garde celui de la ligne s'il en fait partie, sinon aucun (pas de devinette).
           const ids = [...new Set(rows.map(r => String(r.id || '')).filter(x => x && !x.startsWith('ps_')))];
           const pid = ids.length === 1 ? ids[0] : (line.productId && ids.includes(String(line.productId)) ? String(line.productId) : '');
-          return { o, need, got: 0, pid };
+          return { o, need, got: 0, pid, restored: rows.length > 0 && rows.every(r => r._restored) }; // V12.25
         }).filter(c => c.need > 0).sort((a, b) => casCmp(kbCasiersOf(a.o)[0] || 'ZZZ', kbCasiersOf(b.o)[0] || 'ZZZ'));
         let rest = total;
         // 1) casiers explicitement choisis à la prépa
@@ -2383,7 +2386,7 @@
         for (const cand of cands) { if (rest <= 0) break; const g = Math.min(cand.need - cand.got, rest); cand.got += g; rest -= g; }
         for (const cand of cands) if (cand.got > 0) {
           const k = kbClientKey(cand.o);
-          (byClient[k] = byClient[k] || []).push({ lmId: l.id, produit: l.produit, producteur: l.producteur || '', productId: cand.pid || l.productId || '', qty: cand.got, casier: kbCasiersOf(cand.o)[0] || '' }); // V10.81 (+) productId · V12.07 ID de la commande du client
+          (byClient[k] = byClient[k] || []).push({ lmId: l.id, produit: l.produit, producteur: l.producteur || '', productId: cand.pid || l.productId || '', qty: cand.got, casier: kbCasiersOf(cand.o)[0] || '', ...(cand.restored ? { restored: true } : {}) }); // V10.81 (+) productId · V12.07 ID de la commande du client
         }
         if (rest > 0) left.push({ lmId: l.id, produit: l.produit, producteur: l.producteur || '', qty: rest });
       }
@@ -4807,7 +4810,7 @@
       if (q0 - pz <= 0) continue;
       items.push({
         ...it,
-        ...(pz > 0 ? { qty: q0 - pz, quantity: q0 - pz } : {}),
+        ...(pz > 0 ? { qty: q0 - pz, quantity: q0 - pz, _lmOf: q0 } : {}),
         _lm: true,
         ...(it.cat === 'nd' || prep.ndForce && prep.ndForce[lmK] ? {
           cat: 'nd'
@@ -4824,6 +4827,11 @@
         } : {})
       });
       continue;
+    }
+    // V12.25 — rupture / partiel prépa annulé par « ➕ Rajouter » en distrib : marqué pour la dernière minute (déjà facturé)
+    if (prep.overrides && prep.overrides[k] && prep.status && (prep.status[k] === 'rupture' || prep.status[k] === 'partiel')) {
+      const rq = prep.status[k] === 'rupture' ? (Number(it.qty || it.quantity) || 1) : kbPartMiss(prep, k, it.qty || 1);
+      if (rq > 0) it = { ...it, _restored: true, _restoredN: rq };
     }
     const miss = prep.overrides && prep.overrides[k] ? 0 : kbPartMiss(prep, k, it.qty || 1);
     if (miss > 0) {
@@ -4861,7 +4869,7 @@
       // V12.24 — articles déjà posés au casier : restent normaux ; seul le reste part en dernière minute
       const q0 = Number(it.qty || it.quantity) || 1, pz = kbLmPosed(prep, k, q0);
       if (pz >= q0) it = { ...it, _lmPosed: true };
-      else if (pz > 0) { items.push({ ...it, qty: pz, quantity: pz, _lmPosed: true }); it = { ...it, qty: q0 - pz, quantity: q0 - pz, _lm: true }; }
+      else if (pz > 0) { items.push({ ...it, qty: pz, quantity: pz, _lmPosed: true, _lmOf: q0 }); it = { ...it, qty: q0 - pz, quantity: q0 - pz, _lm: true, _lmOf: q0 }; }
       else it = { ...it, _lm: true };
     }
     const pkn = String(site || '').toUpperCase() + '||' + it.produit;
@@ -7534,7 +7542,7 @@
       };
       const lmAddWrite = async (day, k, items, who, at) => storage.setDoc(`day_${day}_lmdone`, ('lmadd|' + encodeURIComponent(String(k))).slice(0, 700),
         { kind: 'lmadd', orderIds: String(k).split('|'), items, done: items.length > 0, by: who, at, auto: 'reception' }, { replace: true });
-      const lmAddItems = (arr, acks) => arr.filter(x => !x.certain && (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived)
+      const lmAddItems = (arr, acks) => arr.filter(x => !x.certain && !x.restored && (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived) // V12.25 — rajouté = déjà facturé
         .map(p => ({ productId: String(p.productId || ''), produit: p.produit || '', producteur: p.producteur || '', qty: Number(p.qty) || 1 }));
       const lmRefundIds = (line) => {
         const out = [];
@@ -7586,7 +7594,7 @@
               if (!miss) { await storage.deleteDoc(`day_${day}_refunds`, id).catch(() => {}); continue; }
               const cents = (it.consumer_price || 0) * miss;
               await storage.setDoc(`day_${day}_refunds`, id, { orderId: o.orderId, productId: it.id || '', produit: it.produit, producteur: it.producteur || '',
-                client: o.name || displayName(o), email: o.email || '', site: o.site, qty: miss, qtyLine: q0, lineCents: (it.consumer_price || 0) * q0, pct: 100, refundCents: cents, mode: 'total',
+                client: o.name || displayName(o), email: o.email || '', site: o.site, qty: miss, qtyLine: Number(it._lmOf) || q0, lineCents: (it.consumer_price || 0) * (Number(it._lmOf) || q0), /* V12.25 — ligne commandée entière */ pct: 100, refundCents: cents, mode: 'total',
                 detail: 'Dernière minute ' + (arrived ? 'pas arrivée en entier' : 'pas arrivée') + ' (réception boutique)', status: 'a_qualifier', reason: '', createdBy: who, createdAt: at,
                 retourPdp: false, retourDlc: '', retWhy: 'absent', unit: 0, prepPct: 0, prepN: 0, dlc: '', onPrep: false, lmKo: true });
             }
@@ -7968,7 +7976,7 @@
                               {lmItems.map((p, k) => (
                                 <div key={'lm'+k} style={{display:'flex',alignItems:'center',gap:8,padding:'2px 0'}}>
                                   <span style={{background:'#fff',color:'var(--danger)',borderRadius:6,padding:'0 8px',fontWeight:700,fontSize:17}}>{Number(p.qty)||1}×</span>
-                                  <span>{kbProdName(p.produit)}{p.certain && !lmItems.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : ''} · {dmDest}<KbPoids idx={wIdx} p={p} light /></span>
+                                  <span>{kbProdName(p.produit)}{p.certain && !lmItems.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : ''}{p.restored ? ' (déjà rajouté ➕, déjà facturé)' : ''} · {dmDest}<KbPoids idx={wIdx} p={p} light /></span>
                                 </div>
                               ))}
                               <KbAckBtn label="✅ C'est fait : donné au client" onClick={() => kbAckSet('lm', kbClientKey(o), lmItems, true, session.name)} />
@@ -8312,7 +8320,7 @@
       //   → à « Remettre » (Supprimés → Remettre) par KBG_AncienDistrib au report du soir, sinon non facturée.
       if (kind === 'lm') {
         try {
-          const items = (arr || []).filter(p => p && !p.certain).map(p => ({ productId: String(p.productId || ''), produit: p.produit || '', producteur: p.producteur || '', qty: Number(p.qty) || 1 }));
+          const items = (arr || []).filter(p => p && !p.certain && !p.restored).map(p => ({ /* V12.25 — rajouté = déjà facturé */ productId: String(p.productId || ''), produit: p.produit || '', producteur: p.producteur || '', qty: Number(p.qty) || 1 }));
           if (items.length || !on) await storage.setDoc(`day_${activeDay()}_lmdone`, ('lmadd|' + encodeURIComponent(String(ck))).slice(0, 700), { kind: 'lmadd', orderIds: String(ck).split('|'), items, done: !!on && items.length > 0, by: who || '', at: new Date().toISOString() }, { replace: true });
         } catch (_) {}
       }
@@ -9052,7 +9060,7 @@
     }
   }, React.createElement(KbAckDone, {
     a: kbAckOk(acks, 'lm', kbClientKey(o), lm),
-    txt: "dernière minute donnée",
+    txt: "dernière minute donnée : " + lm.map(p => `${Number(p.qty || p.quantity) || 1}× ${kbProdName(p.produit)}`).join(', ') + " (en plus du casier)", // V12.25
     onUndo: () => kbAckSet('lm', kbClientKey(o), lm, false, session.name)
   })), lm.length > 0 && !kbAckOk(acks, 'lm', kbClientKey(o), lm) && React.createElement("div", {
     style: {
@@ -9099,7 +9107,7 @@
       fontWeight: 700,
       fontSize: 18
     }
-  }, Number(p.qty) || 1, "×"), React.createElement("span", null, kbProdName(p.produit), p.producteur ? ` · ${p.producteur}` : '', p.certain && !lm.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : '', React.createElement(KbPoids, {
+  }, Number(p.qty) || 1, "×"), React.createElement("span", null, kbProdName(p.produit), p.producteur ? ` · ${p.producteur}` : '', p.certain && !lm.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : '', p.restored ? ' (déjà rajouté ➕, déjà facturé)' : '', React.createElement(KbPoids, {
     idx: wIdx,
     p: p,
     light: true

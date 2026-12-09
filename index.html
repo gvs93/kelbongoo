@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.24) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.25) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.24';
+const APP_VERSION = 'V12.25';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -1954,15 +1954,16 @@ function kbLmAttribution(lastminute, site, clients) {
     };
     lines.push(line);
     const cands = (clients || []).map(o => {
-      const rows = [...(o.removed || []), ...(o.items || []).filter(it => it._lm)].filter(r => kbLmMatch(line, r));
-      const need = rows.reduce((t, r) => t + (Number(r.qty || r.quantity) || 1), 0);
+      const rows = [...(o.removed || []), ...(o.items || []).filter(it => it._lm || it._restored)].filter(r => kbLmMatch(line, r));
+      const need = rows.reduce((t, r) => t + (r._restoredN != null ? Number(r._restoredN) : Number(r.qty || r.quantity) || 1), 0);
       const ids = [...new Set(rows.map(r => String(r.id || '')).filter(x => x && !x.startsWith('ps_')))];
       const pid = ids.length === 1 ? ids[0] : line.productId && ids.includes(String(line.productId)) ? String(line.productId) : '';
       return {
         o,
         need,
         got: 0,
-        pid
+        pid,
+        restored: rows.length > 0 && rows.every(r => r._restored)
       };
     }).filter(c => c.need > 0).sort((a, b) => casCmp(kbCasiersOf(a.o)[0] || 'ZZZ', kbCasiersOf(b.o)[0] || 'ZZZ'));
     let rest = total;
@@ -1988,7 +1989,10 @@ function kbLmAttribution(lastminute, site, clients) {
         producteur: l.producteur || '',
         productId: cand.pid || l.productId || '',
         qty: cand.got,
-        casier: kbCasiersOf(cand.o)[0] || ''
+        casier: kbCasiersOf(cand.o)[0] || '',
+        ...(cand.restored ? {
+          restored: true
+        } : {})
       });
     }
     if (rest > 0) left.push({
@@ -5571,7 +5575,8 @@ function applyPrepToOrder(o, prep) {
         ...it,
         ...(pz > 0 ? {
           qty: q0 - pz,
-          quantity: q0 - pz
+          quantity: q0 - pz,
+          _lmOf: q0
         } : {}),
         _lm: true,
         ...(it.cat === 'nd' || prep.ndForce && prep.ndForce[lmK] ? {
@@ -5589,6 +5594,14 @@ function applyPrepToOrder(o, prep) {
         } : {})
       });
       continue;
+    }
+    if (prep.overrides && prep.overrides[k] && prep.status && (prep.status[k] === 'rupture' || prep.status[k] === 'partiel')) {
+      const rq = prep.status[k] === 'rupture' ? Number(it.qty || it.quantity) || 1 : kbPartMiss(prep, k, it.qty || 1);
+      if (rq > 0) it = {
+        ...it,
+        _restored: true,
+        _restoredN: rq
+      };
     }
     const miss = prep.overrides && prep.overrides[k] ? 0 : kbPartMiss(prep, k, it.qty || 1);
     if (miss > 0) {
@@ -5633,13 +5646,15 @@ function applyPrepToOrder(o, prep) {
           ...it,
           qty: pz,
           quantity: pz,
-          _lmPosed: true
+          _lmPosed: true,
+          _lmOf: q0
         });
         it = {
           ...it,
           qty: q0 - pz,
           quantity: q0 - pz,
-          _lm: true
+          _lm: true,
+          _lmOf: q0
         };
       } else it = {
         ...it,
@@ -10568,7 +10583,7 @@ function ClientsPage({
   }, {
     replace: true
   });
-  const lmAddItems = (arr, acks) => arr.filter(x => !x.certain && (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived).map(p => ({
+  const lmAddItems = (arr, acks) => arr.filter(x => !x.certain && !x.restored && (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived).map(p => ({
     productId: String(p.productId || ''),
     produit: p.produit || '',
     producteur: p.producteur || '',
@@ -10684,8 +10699,8 @@ function ClientsPage({
             email: o.email || '',
             site: o.site,
             qty: miss,
-            qtyLine: q0,
-            lineCents: (it.consumer_price || 0) * q0,
+            qtyLine: Number(it._lmOf) || q0,
+            lineCents: (it.consumer_price || 0) * (Number(it._lmOf) || q0),
             pct: 100,
             refundCents: cents,
             mode: 'total',
@@ -11665,7 +11680,7 @@ function ClientsPage({
         fontWeight: 700,
         fontSize: 17
       }
-    }, Number(p.qty) || 1, "\xD7"), React.createElement("span", null, kbProdName(p.produit), p.certain && !lmItems.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : '', " \xB7 ", dmDest, React.createElement(KbPoids, {
+    }, Number(p.qty) || 1, "\xD7"), React.createElement("span", null, kbProdName(p.produit), p.certain && !lmItems.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : '', p.restored ? ' (déjà rajouté ➕, déjà facturé)' : '', " \xB7 ", dmDest, React.createElement(KbPoids, {
       idx: wIdx,
       p: p,
       light: true
@@ -12551,7 +12566,7 @@ async function kbAckSet(kind, ck, arr, on, who) {
   }
   if (kind === 'lm') {
     try {
-      const items = (arr || []).filter(p => p && !p.certain).map(p => ({
+      const items = (arr || []).filter(p => p && !p.certain && !p.restored).map(p => ({
         productId: String(p.productId || ''),
         produit: p.produit || '',
         producteur: p.producteur || '',
@@ -13514,7 +13529,7 @@ function ClientDetailV4({
     }
   }, React.createElement(KbAckDone, {
     a: kbAckOk(acks, 'lm', kbClientKey(o), lm),
-    txt: "dernière minute donnée",
+    txt: "dernière minute donnée : " + lm.map(p => `${Number(p.qty || p.quantity) || 1}× ${kbProdName(p.produit)}`).join(', ') + " (en plus du casier)",
     onUndo: () => kbAckSet('lm', kbClientKey(o), lm, false, session.name)
   })), lm.length > 0 && !kbAckOk(acks, 'lm', kbClientKey(o), lm) && React.createElement("div", {
     style: {
@@ -13561,7 +13576,7 @@ function ClientDetailV4({
       fontWeight: 700,
       fontSize: 18
     }
-  }, Number(p.qty) || 1, "×"), React.createElement("span", null, kbProdName(p.produit), p.producteur ? ` · ${p.producteur}` : '', p.certain && !lm.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : '', React.createElement(KbPoids, {
+  }, Number(p.qty) || 1, "×"), React.createElement("span", null, kbProdName(p.produit), p.producteur ? ` · ${p.producteur}` : '', p.certain && !lm.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : '', p.restored ? ' (déjà rajouté ➕, déjà facturé)' : '', React.createElement(KbPoids, {
     idx: wIdx,
     p: p,
     light: true
