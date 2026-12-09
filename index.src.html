@@ -825,7 +825,13 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.19';
+    const APP_VERSION = 'V12.20';
+    // V12.20 — (09/12/2026) RETOURS PDP (demande Henry). • Rolls / dollies / cagettes vides (pas les consignes) : la boutique
+    //   demande l'ENLÈVEMENT sans quantité (cases à cocher), le chauffeur indique ce qu'il a pris (−/+ sans maximum) ;
+    //   rien pris = la demande reste. Doc pdp_returns : noQty:true, askTypes:['roll','dolly','cagette'].
+    //   • Traçabilité visible partout dans Retours PDP (master, à traiter, nouvelle section « 🚚 Pas encore à PDP ») :
+    //   demandé le … par … · 🚚 récupéré le … par (chauffeur) · 🔍 vérifié · 🏭 déposé à PDP le … par … → on sait si c'est
+    //   normal de ne pas l'avoir reçu (pas encore récupéré, ou récupéré mais pas déposé).
     // V12.19 — (09/12/2026) DERNIÈRE MINUTE EN CAGETTE ND + RÉCEPTION PARTIELLE (demande Henry : « 4 poulets sur 6 → aux meilleurs
     //   clients », « l'info casier en prépa mais à mettre en cagette ND »). • Prépa : les dernières minutes restent listées par
     //   casier (= quel client) avec la consigne « → tout dans la cagette ND du lieu ». • Distrib : ✅ Arrivé demande COMBIEN ;
@@ -35441,7 +35447,25 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       { k: 'cagette', ic: '🧺', l: 'Cagettes', c: '#2e7d32' },
     ];
     const kbContOf = (r) => ({ roll: Number(r.roll != null ? r.roll : (r.kind === 'rolls' && r.dolly == null && r.cagette == null ? r.qty : 0)) || 0, dolly: Number(r.dolly) || 0, cagette: Number(r.cagette) || 0 });
-    const kbContLabel = (q) => KB_CONT.filter(t => q[t.k]).map(t => `${q[t.k]} ${t.l.toLowerCase().replace(/s$/, '')}${q[t.k] > 1 ? 's' : ''}`).join(' · ') || '—';
+    const KB_CONT_SG = { roll: 'roll', dolly: 'dolly', cagette: 'cagette' }; // V12.20 — « 1 dolly » (avant : « 1 dollie »)
+    const kbContLabel = (q) => KB_CONT.filter(t => q[t.k]).map(t => `${q[t.k]} ${q[t.k] > 1 ? t.l.toLowerCase() : KB_CONT_SG[t.k]}`).join(' · ') || '—';
+    // V12.20 — demande sans quantité : « enlever rolls · dollies » ; une fois pris : quantités prises
+    const kbContTxt = (r) => { const q = kbContOf(r || {}), n = KB_CONT.reduce((a, t) => a + q[t.k], 0); if (n) return kbContLabel(q);
+      const a = (r && r.askTypes) || []; return a.length ? 'enlever : ' + KB_CONT.filter(t => a.includes(t.k)).map(t => t.l.toLowerCase()).join(' · ') : '—'; };
+    const kbDT = (iso) => { if (!iso) return ''; try { return new Date(iso).toLocaleString('fr-FR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' }); } catch (_) { return String(iso).slice(0, 16); } };
+    // V12.20 — chemin d'un retour PDP : demandé → récupéré → vérifié → déposé à PDP
+    function KbPdpTrace({ asked, askedBy, rec, recBy, ver, verBy, dep, depBy }) {
+      const st = { display: 'block', fontSize: 13, lineHeight: 1.35 };
+      return (
+        <div style={{ marginTop: 4, padding: '6px 8px', background: '#f5f7fa', borderRadius: 8, border: '1px solid #e0e6ed' }}>
+          {asked && <span style={st}>📝 Demandé le {kbDT(asked)}{askedBy ? ' par ' + askedBy : ''}</span>}
+          <span style={{ ...st, fontWeight: 700, color: rec ? '#1565c0' : '#e65100' }}>{rec ? `🚚 Récupéré le ${kbDT(rec)}${recBy ? ' par ' + recBy : ''}` : '⏳ Pas encore récupéré par le chauffeur'}</span>
+          {ver && <span style={st}>🔍 Vérifié le {kbDT(ver)}{verBy ? ' par ' + verBy : ''}</span>}
+          {rec && <span style={{ ...st, fontWeight: 700, color: dep ? '#2e7d32' : '#e65100' }}>{dep ? `🏭 Déposé à PDP le ${kbDT(dep)}${depBy ? ' par ' + depBy : ''}` : '🏭 Pas encore déposé à PDP (encore dans le camion)'}</span>}
+        </div>);
+    }
+    const kbTraceR = (r) => ({ asked: r.createdAt, askedBy: r.createdBy, rec: r.recoveredAt, recBy: r.recoveredBy, ver: r.verifiedAt, verBy: r.verifiedBy, dep: r.depositedAt, depBy: r.depositedBy });
+    const kbTraceF = (f) => ({ rec: f.pdpRecoveredAt, recBy: f.pdpRecoveredBy, ver: f.pdpVerifiedAt, verBy: f.pdpVerifiedBy, dep: f.pdpDepositedAt, depBy: f.pdpDepositedBy });
     async function kbContainersDeliver(day, list) {
       for (const x of (list || [])) {
         if (!x || !x.site) continue;
@@ -35461,7 +35485,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const showToast = React.useContext(ToastContext);
       const [all, setAll] = React.useState([]);
       const [doc, setDoc] = React.useState(null);
-      const [ask, setAsk] = React.useState({ roll: 0, dolly: 0, cagette: 0 });
+      const [ask, setAsk] = React.useState({ roll: false, dolly: false, cagette: false }); // V12.20 — sans quantité
       const [cnt, setCnt] = React.useState(null); // comptage en cours
       const [busy, setBusy] = React.useState(false);
       React.useEffect(() => storage.subscribe('pdp_returns', a => setAll((a || []).filter(r => r.kind === 'rolls' && r.site === site))), [site]);
@@ -35469,7 +35493,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (!site) return null;
       const onSite = kbContOnSite(doc, all);
       const open = all.filter(r => r.status !== 'treated');
-      const tot = ask.roll + ask.dolly + ask.cagette;
+      const askTypes = KB_CONT.filter(t => ask[t.k]).map(t => t.k), tot = askTypes.length;
       const Step = ({ v, set }) => (
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <button type="button" className="btn-secondary" style={{ minWidth: 48, minHeight: 48, fontSize: 22 }} onClick={() => set(Math.max(0, v - 1))}>−</button>
@@ -35477,15 +35501,16 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           <button type="button" className="btn-secondary" style={{ minWidth: 48, minHeight: 48, fontSize: 22 }} onClick={() => set(v + 1)}>+</button>
         </span>);
       const send = async () => {
-        if (!tot) { showToast('Mets au moins 1 roll, dolly ou cagette'); return; }
-        if (!window.confirm(`Demander au chauffeur de récupérer à ${site} :\n${kbContLabel(ask)} ?`)) return;
+        if (!tot) { showToast('Coche au moins rolls, dollies ou cagettes'); return; }
+        const what = kbContTxt({ askTypes });
+        if (!window.confirm(`Demander au chauffeur d'enlever à ${site} :\n${what}\n\nIl prend ce qu'il peut et indique combien.`)) return;
         setBusy(true);
         try {
-          const id = `pdpret_rolls_${site}_${Date.now()}`, now = new Date().toISOString(), lbl = '🛒 ' + kbContLabel(ask);
-          await storage.setDoc('pdp_returns', id, { id, kind: 'rolls', site, roll: ask.roll, dolly: ask.dolly, cagette: ask.cagette, produit: lbl, producteur: '', productKey: 'ROLLS', productLabel: lbl, qty: tot, clientName: '', dlc: '',
+          const id = `pdpret_rolls_${site}_${Date.now()}`, now = new Date().toISOString(), lbl = '🛒 ' + what;
+          await storage.setDoc('pdp_returns', id, { id, kind: 'rolls', site, noQty: true, askTypes, roll: 0, dolly: 0, cagette: 0, produit: lbl, producteur: '', productKey: 'ROLLS', productLabel: lbl, qty: 0, clientName: '', dlc: '',
             pickupDate: nextDistribDateForSite(site, activeDay()) || '', remark: 'Contenants vides à ramener à PDP', day: activeDay(), status: 'pending', createdBy: session.name, createdAt: now, updatedAt: now });
-          showToast(`🛒 Demande envoyée : ${kbContLabel(ask)}`);
-          setAsk({ roll: 0, dolly: 0, cagette: 0 });
+          showToast(`🛒 Demande envoyée : ${what}`);
+          setAsk({ roll: false, dolly: false, cagette: false });
         } catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
       };
       const saveCount = async () => {
@@ -35512,9 +35537,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 </div>
               </div>}
           <div style={{ fontSize: 14, fontWeight: 700, marginTop: 12 }}>🚚 Faire récupérer par le chauffeur (vides)</div>
-          {KB_CONT.map(t => <div key={t.k} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 0' }}><b style={{ fontSize: 17 }}>{t.ic} {t.l}</b><Step v={ask[t.k]} set={v => setAsk(a => ({ ...a, [t.k]: v }))} /></div>)}
+          <div style={{ fontSize: 13, color: 'var(--ink-mute)' }}>Pas de quantité : coche ce qu'il faut enlever, le chauffeur prend ce qu'il peut.</div>
+          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>{KB_CONT.map(t => <button key={t.k} type="button" onClick={() => setAsk(a => ({ ...a, [t.k]: !a[t.k] }))}
+            style={{ flex: 1, minHeight: 64, borderRadius: 14, border: '3px solid ' + t.c, background: ask[t.k] ? t.c : '#fff', color: ask[t.k] ? '#fff' : t.c, fontSize: 16, fontWeight: 800 }}>{ask[t.k] ? '☑' : '☐'} {t.ic}<br />{t.l}</button>)}</div>)}
           <button type="button" className="btn-primary" disabled={busy || !tot} onClick={send} style={{ width: '100%', minHeight: 56, fontSize: 17, fontWeight: 800, marginTop: 6, background: tot ? '#6d4c41' : '#bdbdbd', borderColor: tot ? '#6d4c41' : '#bdbdbd' }}>{busy ? '⏳…' : tot ? `🚚 Demander la récupération · ${kbContLabel(ask)}` : 'Choisis au moins un roll, dolly ou cagette'}</button>
-          {open.map(r => <div key={r.id} style={{ fontSize: 14, fontWeight: 700, marginTop: 6, color: r.status === 'pending' ? '#e65100' : '#2e7d32' }}>{r.status === 'pending' ? '⏳' : '✅'} {kbContLabel(kbContOf(r))} · demandé par {r.createdBy} le {formatDateShort(String(r.createdAt || '').slice(0, 10))}{r.status === 'pending' ? ' · en attente du chauffeur' : ' · pris par ' + (r.recoveredBy || 'le chauffeur')}</div>)}
+          {open.map(r => <div key={r.id} style={{ fontSize: 14, fontWeight: 700, marginTop: 6, color: r.status === 'pending' ? '#e65100' : '#2e7d32' }}>{r.status === 'pending' ? '⏳' : '✅'} {kbContTxt(r)} · demandé par {r.createdBy} le {formatDateShort(String(r.createdAt || '').slice(0, 10))}{r.status === 'pending' ? ' · en attente du chauffeur' : ' · pris par ' + (r.recoveredBy || 'le chauffeur')}</div>)}
         </div>);
     }
 
@@ -35799,6 +35826,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>{r.kind === 'rolls' ? '' : (r.dlc ? 'DLC ' + formatDateShort(r.dlc) : 'DLC ?')}{r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}{r.treatedBy ? ' · traité par ' + r.treatedBy : ''}{r.remark ? ' · « ' + r.remark + ' »' : ''}</div>
                   {r.kind !== 'rolls' && <KbPdpRetOrigin r={r} />}
+                  <KbPdpTrace {...kbTraceR(r)} />
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
                     {r.status !== 'treated' && r.kind !== 'rolls' && btn('🎯 Choisir la destination', () => setMDest(r.id), 'var(--master)')}
                     {['recovered', 'verified', 'deposited'].includes(r.status) && r.kind === 'rolls' && btn('✓ Reçus à PDP', () => treatRolls(r), '#6d4c41')}
@@ -35819,6 +35847,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <span style={{ fontSize: 13, fontWeight: 700 }}>{L.t ? '✅ traité → ' + (KB_DEST_UI[L.t.destination] ? KB_DEST_UI[L.t.destination].label : L.t.destination) : L.f.pdpRecoveredAt ? '📦 récupéré' : '🚚 à récupérer'}</span>
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>📦 Commande non récupérée de {L.f.consumer_name || '(client)'}{L.it.dlc ? ' · DLC ' + formatDateShort(L.it.dlc) : ''}</div>
+                  {L.idx === 0 && <KbPdpTrace {...kbTraceF(L.f)} />}
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
                     {!L.t && btn('🎯 Choisir la destination', () => setMDest(L.id), 'var(--master)')}
                     {L.t && btn('↩️ Annuler le traitement', () => masterUndoLine(L.id), '#ef6c00')}
@@ -35836,6 +35865,35 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           <h1 style={{ margin: 0, fontSize: 28 }}>↩️ Retours PDP · à traiter</h1>
           {!B.ready && <p>Chargement…</p>}
           {masterPanel()}
+          {B.ready && !isDriver && (() => { // V12.20 — où en est le chauffeur : pas encore récupéré / dans le camion
+            const man = [...B.recoverManual, ...B.pickedManual, ...B.verifiedManual, ...(B.notFoundManual || [])];
+            const ords = [...B.recoverOrders, ...B.pickedOrders, ...B.verifiedOrders];
+            const n = man.length + ords.length;
+            if (!n) return null;
+            return (
+              <details className="card" style={{ padding: '12px 14px', border: '3px solid #e65100', background: '#fff8e1' }}>
+                <summary style={{ fontSize: 18, fontWeight: 700, cursor: 'pointer', color: '#e65100' }}>🚚 Pas encore arrivés à PDP ({n}) — où en est le chauffeur</summary>
+                <div className="stack" style={{ gap: 8, marginTop: 10 }}>
+                  {man.sort((a, b) => String(a.site).localeCompare(String(b.site))).map(r => (
+                    <div key={r.id} style={{ background: '#fff', borderRadius: 12, padding: '8px 12px', border: '2px solid #ffcc80' }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{r.site}</span>
+                        <b style={{ fontSize: 16 }}>{r.kind === 'rolls' ? '🛒 ' + kbContTxt(r) : (r.produit || r.productLabel) + ((r.qty || 1) > 1 ? ' ×' + r.qty : '')}</b>
+                        {r.status === 'notfound' && <span style={{ fontSize: 13, fontWeight: 700, color: '#b71c1c' }}>❓ pas trouvé par le chauffeur</span>}
+                      </div>
+                      <KbPdpTrace {...kbTraceR(r)} />
+                    </div>))}
+                  {ords.map(f => (
+                    <div key={f.id || f.orderId} style={{ background: '#fff', borderRadius: 12, padding: '8px 12px', border: '2px solid #ffcc80' }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <span style={{ background: kbSiteColor(f.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{f.site}</span>
+                        <b style={{ fontSize: 16 }}>📦 Commande non récupérée · {f.consumer_name || '(client)'} · {(f.items || []).length} produit(s)</b>
+                      </div>
+                      <KbPdpTrace {...kbTraceF(f)} />
+                    </div>))}
+                </div>
+              </details>);
+          })()}
           {B.ready && (B.treatManual.length + B.treatLines.length) === 0 && (
             <div className="card" style={{ textAlign: 'center', padding: '22px 14px', border: '3px solid #2e7d32', background: '#e8f5e9' }}>
               <div style={{ fontSize: 46 }}>{B.treatedToday.length ? '🎉' : '👍'}</div>
@@ -35856,8 +35914,9 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div style={{ fontSize: 23, fontWeight: 700 }}>{r.produit || r.productLabel}{(r.qty || 1) > 1 ? <span style={{ color: '#c62828' }}> ×{r.qty}</span> : ''}</div>
                 <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '3px 10px', fontWeight: 700, height: 'fit-content' }}>{r.site}</span>
               </div>
-              <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>{r.kind === 'rolls' ? 'Contenants vides : ' + kbContLabel(kbContOf(r)) : <>{r.producteur ? r.producteur + ' · ' : ''}{r.dlc ? <>DLC <b>{formatDateShort(r.dlc)}</b></> : 'DLC non renseignée'}</>}{r.depositedBy ? ' · 🏭 déposé par ' + r.depositedBy + (r.depositedAt ? ' à ' + kbHhmm(r.depositedAt) : '') : r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}</div>
+              <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>{r.kind === 'rolls' ? 'Contenants vides : ' + kbContTxt(r) : <>{r.producteur ? r.producteur + ' · ' : ''}{r.dlc ? <>DLC <b>{formatDateShort(r.dlc)}</b></> : 'DLC non renseignée'}</>}{r.depositedBy ? ' · 🏭 déposé par ' + r.depositedBy + (r.depositedAt ? ' à ' + kbHhmm(r.depositedAt) : '') : r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}</div>
               {r.kind !== 'rolls' && <KbPdpRetOrigin r={r} />}
+              <KbPdpTrace {...kbTraceR(r)} />
               <KbPdpPhotoStrip photos={kbPdpPhotosFor(photosAll, r.site, r.recoveredAt)} />
               {isMaster && <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
                 {r.kind !== 'rolls' && <button className="btn-secondary" style={{ fontSize: 14, color: '#4a148c', borderColor: '#4a148c' }} onClick={() => setFix({ r, mode: 'edit' })}>✏️ Corriger le produit</button>}
@@ -35880,6 +35939,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               </div>
               <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>📦 Commande non récupérée de {L.f.consumer_name || '(client)'}{L.it.dlc ? <> · DLC <b>{formatDateShort(L.it.dlc)}</b></> : ''}{L.f.pdpDepositedBy ? ' · 🏭 déposé par ' + L.f.pdpDepositedBy : ''}</div>
               {L.idx === 0 || !B.treatLines.some(x => x.f === L.f && x.idx < L.idx) ? <KbPdpPhotoStrip photos={kbPdpPhotosFor(photosAll, L.f.site, L.f.pdpRecoveredAt)} /> : null}
+              {L.idx === 0 || !B.treatLines.some(x => x.f === L.f && x.idx < L.idx) ? <KbPdpTrace {...kbTraceF(L.f)} /> : null}
               <DestButtons dlc={L.it.dlc} onPick={(d) => treatLine(L, d)} />
               <LostBtn on={() => lostLine(L)} />
             </div>
@@ -41581,11 +41641,19 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const takeCont = async (x) => {
         setBusy(true);
         try {
-          const ask = kbContOf(x.r), got = { ...ask, ...(take[x.r.id] || {}) };
+          const ask = kbContOf(x.r), got = { ...(x.r.noQty ? { roll: 0, dolly: 0, cagette: 0 } : ask), ...(take[x.r.id] || {}) };
           const tot = KB_CONT.reduce((a, t) => a + (Number(got[t.k]) || 0), 0);
+          const ok = { status: 'verified', recoveredBy: session.name, recoveredAt: now(), verifiedBy: session.name, verifiedAt: now() };
+          if (x.r.noQty) { // V12.20 — sans quantité : ce qui est pris = la demande est faite ; rien pris = la demande reste
+            if (!tot) { showToast('Mets combien tu as pris (rien pris : la demande reste pour la prochaine fois)'); return; }
+            const lbl = '🛒 ' + kbContLabel(got);
+            await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now(), roll: got.roll, dolly: got.dolly, cagette: got.cagette, qty: tot, produit: lbl, productLabel: lbl });
+            await storage.setDoc('pdp_returns', x.r.id, ok);
+            setTake(o => { const k = { ...o }; delete k[x.r.id]; return k; });
+            showToast('✓ ' + x.r.site + ' · ' + kbContLabel(got) + ' dans le camion'); return;
+          }
           const rest = {}; KB_CONT.forEach(t => { rest[t.k] = Math.max(0, (ask[t.k] || 0) - (Number(got[t.k]) || 0)); });
           const nRest = KB_CONT.reduce((a, t) => a + rest[t.k], 0);
-          const ok = { status: 'verified', recoveredBy: session.name, recoveredAt: now(), verifiedBy: session.name, verifiedAt: now() };
           if (!nRest) { await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now() }); await storage.setDoc('pdp_returns', x.r.id, ok); showToast('✓ ' + x.r.site + ' · ' + kbContLabel(ask) + ' dans le camion'); return; }
           if (tot) { const lbl = '🛒 ' + kbContLabel(got); await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now(), roll: got.roll, dolly: got.dolly, cagette: got.cagette, qty: tot, produit: lbl, productLabel: lbl, askedInit: ask });
             await storage.setDoc('pdp_returns', x.r.id, ok); }
@@ -41597,6 +41665,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         } catch (e) { denied(e); } finally { setBusy(false); }
       };
       const contTot = {}; contTake.forEach(r => { const c = kbContOf(r); KB_CONT.forEach(t => { contTot[t.k] = (contTot[t.k] || 0) + (c[t.k] || 0); }); });
+      const contNq = Array.from(new Set(contTake.filter(r => r.noQty).flatMap(r => r.askTypes || []))); // V12.20
       const contSites = Array.from(new Set(contTake.map(r => r.site || '?'))).sort();
       // ── 🔍 vérification d'un lieu (photos en haut) ──
       const itemsOf = (x) => x.k === 'm' ? [{ key: x.key, label: kbProdName(x.r.produit || x.r.productLabel), qty: x.r.qty || 1, sub: [x.r.clientName, x.r.dlc ? 'DLC ' + formatDateShort(x.r.dlc) : ''].filter(Boolean).join(' · ') }]
@@ -41651,7 +41720,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           {B.ready && contTake.length > 0 && <button type="button" onClick={() => setContOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', textAlign: 'left', border: '2px solid #a1887f', borderRadius: 14, background: '#efebe9', color: '#3e2723', padding: '8px 12px', cursor: 'pointer' }}>
             <span style={{ fontSize: 26 }}>🛒</span>
             <span style={{ flex: 1, minWidth: 0 }}><b style={{ fontSize: 16, display: 'block' }}>Pense aux contenants vides</b>
-              <span style={{ fontSize: 14 }}>{kbContLabel(contTot)} · {contSites.join(', ')}</span></span>
+              <span style={{ fontSize: 14 }}>{[KB_CONT.some(t => contTot[t.k]) ? kbContLabel(contTot) : '', contNq.length ? kbContTxt({ askTypes: contNq }) : ''].filter(Boolean).join(' · ')} · {contSites.join(', ')}</span></span>
             <span style={{ fontSize: 14, fontWeight: 800, color: '#6d4c41', whiteSpace: 'nowrap' }}>Détail ›</span>
           </button>}
           {contOpen && (
@@ -41660,16 +41729,16 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><b style={{ flex: 1, fontSize: 22 }}>🛒 Contenants vides à ramener</b><button type="button" onClick={() => setContOpen(false)} style={{ width: 44, height: 44, borderRadius: 22, border: 'none', background: '#eceff1', fontSize: 20, fontWeight: 900 }}>✕</button></div>
                 <div style={{ fontSize: 14, color: '#607d8b', margin: '2px 0 10px' }}>Pour info : si tu as la place. Ce que tu ne prends pas reste demandé pour la prochaine fois.</div>
                 {!contTake.length && <div style={{ fontSize: 18, fontWeight: 700, color: '#2e7d32' }}>👍 Plus rien à ramener</div>}
-                {contTake.slice().sort((a, b) => String(a.site).localeCompare(String(b.site))).map(r => { const x = { k: 'm', r, key: 'm_' + r.id }, ask = kbContOf(r), got = { ...ask, ...(take[r.id] || {}) }; return (
+                {contTake.slice().sort((a, b) => String(a.site).localeCompare(String(b.site))).map(r => { const x = { k: 'm', r, key: 'm_' + r.id }, ask = kbContOf(r), nq = !!r.noQty, got = { ...(nq ? { roll: 0, dolly: 0, cagette: 0 } : ask), ...(take[r.id] || {}) }; return (
                   <div key={r.id} style={{ border: '3px solid ' + kbSiteColor(r.site), borderRadius: 14, padding: '8px 12px', marginBottom: 8 }}>
                     <div style={{ fontSize: 20, fontWeight: 900 }}>📍 {r.site} <span style={{ fontSize: 14, fontWeight: 600, color: '#607d8b' }}>{siteLabel(r.site) !== r.site ? siteLabel(r.site) : ''}</span></div>
-                    {KB_CONT.filter(t => ask[t.k]).map(t => (
+                    {KB_CONT.filter(t => nq ? (r.askTypes || []).includes(t.k) : ask[t.k]).map(t => (
                       <div key={t.k} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '3px 0' }}>
-                        <span style={{ fontSize: 17, fontWeight: 700 }}>{t.ic} {t.l} <span style={{ fontSize: 13, color: '#607d8b' }}>(demandé {ask[t.k]})</span></span>
+                        <span style={{ fontSize: 17, fontWeight: 700 }}>{t.ic} {t.l} <span style={{ fontSize: 13, color: '#607d8b' }}>{nq ? '(combien tu prends ?)' : `(demandé ${ask[t.k]})`}</span></span>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                           <button type="button" disabled={busy} onClick={() => setTake(o => ({ ...o, [r.id]: { ...got, [t.k]: Math.max(0, got[t.k] - 1) } }))} style={{ width: 48, height: 48, borderRadius: 12, fontSize: 26, fontWeight: 800, border: '2px solid #cfd8dc', background: '#fff' }}>−</button>
                           <b style={{ fontSize: 26, minWidth: 32, textAlign: 'center', color: got[t.k] < ask[t.k] ? '#e65100' : 'inherit' }}>{got[t.k]}</b>
-                          <button type="button" disabled={busy || got[t.k] >= ask[t.k]} onClick={() => setTake(o => ({ ...o, [r.id]: { ...got, [t.k]: Math.min(ask[t.k], got[t.k] + 1) } }))} style={{ width: 48, height: 48, borderRadius: 12, fontSize: 26, fontWeight: 800, border: '2px solid #2e7d32', background: '#e8f5e9' }}>+</button>
+                          <button type="button" disabled={busy || (!nq && got[t.k] >= ask[t.k])} onClick={() => setTake(o => ({ ...o, [r.id]: { ...got, [t.k]: nq ? got[t.k] + 1 : Math.min(ask[t.k], got[t.k] + 1) } }))} style={{ width: 48, height: 48, borderRadius: 12, fontSize: 26, fontWeight: 800, border: '2px solid #2e7d32', background: '#e8f5e9' }}>+</button>
                         </span>
                       </div>))}
                     <button type="button" disabled={busy} onClick={() => takeCont(x)} style={{ width: '100%', minHeight: 54, marginTop: 6, borderRadius: 12, border: 'none', background: '#6d4c41', color: '#fff', fontSize: 18, fontWeight: 800 }}>{busy ? '⏳…' : '✓ Pris à ' + r.site + ' (' + kbContLabel(got) + ')'}</button>
