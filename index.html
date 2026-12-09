@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.20) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.21) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -716,7 +716,7 @@ const FIREBASE_CONFIG = {
   measurementId: "G-XYQF244BCR"
 };
 const INACTIVITY_MS = 60 * 60 * 1000;
-const KB_IDLE_LOCK_MS = 60 * 60 * 1000;
+const KB_IDLE_LOCK_MS = 3 * 60 * 1000;
 const PREPARATEURS = ['Robin', 'Diana', 'Mamadou', 'Hamidou', 'Tom', 'Norman', 'Marjorie'];
 const SITES = ["BAR", "BIC", "BOR", "CES", "CHA", "DOM", "FOR", "LIL", "NCA", "NCC", "PAD", "PDC", "PDP", "ROB", "ROM", "STB", "TOL"];
 const SITE_NAMES = {
@@ -743,7 +743,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.20';
+const APP_VERSION = 'V12.21';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -1748,6 +1748,59 @@ function kbErrMsg(e) {
   const m = e && (e.message || e.code) || String(e);
   if (/network|unavailable|internal|deadline/i.test(m)) return 'Serveur injoignable. Réessaie dans un instant.';
   return m.replace(/^Firebase:\s*/, '');
+}
+async function kbConfirmWho(session, reason) {
+  if (!session || session.isMaster || session._masterView) return session && session.name || '—';
+  if (typeof window.__kbAskWho !== 'function') return session.name;
+  return await window.__kbAskWho(reason || '');
+}
+const KB_WHO_COLORS = ['#1565c0', '#2e7d32', '#6a1b9a', '#c62828', '#ef6c00', '#00838f', '#ad1457', '#4e342e', '#283593', '#558b2f'];
+function kbWhoColor(name) {
+  let h = 0;
+  String(name || '').split('').forEach(c => {
+    h = h * 31 + c.charCodeAt(0) >>> 0;
+  });
+  return KB_WHO_COLORS[h % KB_WHO_COLORS.length];
+}
+function KbWhoBadge({
+  session
+}) {
+  if (!session || session.isMaster || session._masterView) return null;
+  const c = kbWhoColor(session.name);
+  return React.createElement("button", {
+    type: "button",
+    onClick: () => {
+      if (typeof window.__kbAskWho === 'function') window.__kbAskWho('switch');
+    },
+    title: "Changer de personne",
+    style: {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 6,
+      padding: '6px 12px',
+      borderRadius: 999,
+      border: 'none',
+      background: c,
+      color: '#fff',
+      fontSize: 17,
+      fontWeight: 800,
+      maxWidth: 230,
+      cursor: 'pointer'
+    }
+  }, React.createElement("span", {
+    style: {
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap'
+    }
+  }, "\uD83D\uDC64 ", String(session.name || '').split(' ')[0]), React.createElement("span", {
+    style: {
+      fontSize: 11,
+      fontWeight: 700,
+      opacity: .9,
+      whiteSpace: 'nowrap'
+    }
+  }, "\xB7 changer"));
 }
 async function kbStaffLogin(code, role, site) {
   const r = await kbCallable('kbgLogin')({
@@ -6270,19 +6323,16 @@ function ToastProvider({
 function KbIdleLockOverlay({
   session,
   onUnlock,
-  onLogout
+  onLogout,
+  reason,
+  onCancel
 }) {
   const [code, setCode] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState('');
-  const ref = React.useRef(null);
-  React.useEffect(() => {
-    try {
-      ref.current && ref.current.focus();
-    } catch (_) {}
-  }, []);
-  const submit = async () => {
-    const c = String(code || '').trim();
+  const isPdp = session.role === 'pdp';
+  const submit = async cc => {
+    const c = String(cc != null ? cc : code || '').trim();
     if (!c) {
       setErr('Entre ton code personnel.');
       return;
@@ -6290,10 +6340,14 @@ function KbIdleLockOverlay({
     setBusy(true);
     setErr('');
     try {
-      const r = await kbStaffLogin(c, session.role === 'prep' ? 'prep' : 'distrib', session.role === 'distrib' ? session.site : undefined);
+      const r = await kbStaffLogin(c, session.role === 'distrib' ? 'distrib' : 'prep', session.role === 'distrib' ? session.site : undefined);
       setCode('');
       setBusy(false);
-      if (r.kbRole === 'pdp') {
+      if (isPdp && r.kbRole !== 'pdp') {
+        setErr('Ce code n\'est pas un code chauffeur.');
+        return;
+      }
+      if (!isPdp && r.kbRole === 'pdp') {
         onLogout();
         return;
       }
@@ -6304,22 +6358,48 @@ function KbIdleLockOverlay({
       setErr(kbErrMsg(e));
     }
   };
+  React.useEffect(() => {
+    const onKey = e => {
+      if (busy) return;
+      if (/^[0-9]$/.test(e.key)) setCode(v => (v + e.key).slice(0, 12));else if (e.key === 'Backspace') setCode(v => v.slice(0, -1));else if (e.key === 'Enter') submit();else if (e.key === 'Escape' && onCancel) onCancel();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+  const sw = reason === 'switch',
+    act = reason && !sw;
+  const col = kbWhoColor(session.name);
+  const key = k => ({
+    width: '100%',
+    height: 64,
+    fontSize: 28,
+    fontWeight: 800,
+    borderRadius: 14,
+    border: '2px solid #cfd8dc',
+    background: k === 'ok' ? '#2e7d32' : '#fff',
+    color: k === 'ok' ? '#fff' : '#111'
+  });
+  const press = k => {
+    if (busy) return;
+    setErr('');
+    if (k === 'del') setCode(v => v.slice(0, -1));else if (k === 'ok') submit();else setCode(v => (v + k).slice(0, 12));
+  };
   return React.createElement("div", {
     style: {
       position: 'fixed',
       inset: 0,
       zIndex: 3000,
-      background: 'rgba(20,30,20,.92)',
+      background: 'rgba(20,30,20,.94)',
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
-      padding: 16
+      padding: 12
     }
   }, React.createElement("div", {
     style: {
       background: '#fff',
-      borderRadius: 18,
-      padding: '22px 20px',
+      borderRadius: 20,
+      padding: '18px 16px',
       width: '100%',
       maxWidth: 380,
       textAlign: 'center',
@@ -6327,63 +6407,80 @@ function KbIdleLockOverlay({
     }
   }, React.createElement("div", {
     style: {
-      fontSize: 46,
+      fontSize: 40,
       lineHeight: 1
     }
-  }, "\uD83D\uDD12"), React.createElement("div", {
+  }, act ? '✋' : sw ? '👤' : '🔒'), React.createElement("div", {
     style: {
-      fontSize: 20,
-      fontWeight: 700,
-      marginTop: 6
+      fontSize: 21,
+      fontWeight: 800,
+      marginTop: 4
     }
-  }, "Qui est l\xE0 ?"), React.createElement("div", {
+  }, act ? 'C\'est qui ?' : sw ? 'Changer de personne' : 'Qui est là ?'), React.createElement("div", {
     style: {
-      fontSize: 13,
-      color: 'var(--ink-mute)',
-      margin: '6px 0 14px'
+      fontSize: 14,
+      color: 'var(--ink-soft)',
+      margin: '4px 0 8px',
+      lineHeight: 1.35
     }
-  }, "1 h sans activit\xE9. Connect\xE9 : ", React.createElement("b", null, session.name), session.role === 'distrib' && session.site ? ` · ${session.site}` : '', ".", React.createElement("br", null), "Entre ", React.createElement("b", null, "ton"), " code personnel pour continuer."), React.createElement("input", {
-    ref: ref,
-    type: "password",
-    inputMode: "numeric",
-    autoComplete: "off",
-    value: code,
-    onChange: e => setCode(e.target.value),
-    onKeyDown: e => {
-      if (e.key === 'Enter') submit();
-    },
-    placeholder: "Code personnel",
+  }, act ? React.createElement(React.Fragment, null, React.createElement("b", null, reason), " : tape TON code, c'est ton nom qui sera not\xE9.") : sw ? 'Tape ton code : la tablette passe à ton nom.' : '3 min sans toucher l\'écran. Tape TON code pour continuer.', React.createElement("span", {
     style: {
-      width: '100%',
-      boxSizing: 'border-box',
-      fontSize: 22,
-      textAlign: 'center',
-      letterSpacing: 4,
-      padding: '12px 10px',
+      display: 'block',
+      marginTop: 4
+    }
+  }, "Connect\xE9 : ", React.createElement("b", {
+    style: {
+      color: col
+    }
+  }, session.name), session.role === 'distrib' && session.site ? ` · ${session.site}` : '')), React.createElement("div", {
+    style: {
+      fontSize: 30,
+      letterSpacing: 10,
+      minHeight: 44,
+      fontWeight: 800,
+      border: '2px solid var(--line)',
       borderRadius: 12,
-      border: '2px solid var(--line)'
+      padding: '4px 0',
+      marginBottom: 8
     }
-  }), err && React.createElement("div", {
+  }, '•'.repeat(code.length) || React.createElement("span", {
+    style: {
+      fontSize: 15,
+      letterSpacing: 0,
+      color: 'var(--ink-mute)',
+      fontWeight: 600
+    }
+  }, "code personnel")), err && React.createElement("div", {
     style: {
       color: 'var(--danger)',
-      fontSize: 13,
-      fontWeight: 600,
-      marginTop: 8
+      fontSize: 14,
+      fontWeight: 700,
+      marginBottom: 6
     }
-  }, err), React.createElement("button", {
-    className: "btn-primary btn-block",
-    disabled: busy,
-    onClick: submit,
+  }, err), React.createElement("div", {
     style: {
-      marginTop: 12,
-      fontSize: 17,
-      padding: 12
+      display: 'grid',
+      gridTemplateColumns: 'repeat(3, 1fr)',
+      gap: 8
     }
-  }, busy ? 'Vérification…' : '✓ Continuer'), React.createElement("button", {
+  }, ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok'].map(k => React.createElement("button", {
+    key: k,
+    type: "button",
+    disabled: busy,
+    onClick: () => press(k),
+    style: key(k)
+  }, k === 'del' ? '⌫' : k === 'ok' ? busy ? '…' : '✓' : k))), onCancel ? React.createElement("button", {
+    className: "btn-ghost btn-block",
+    onClick: onCancel,
+    style: {
+      marginTop: 8,
+      fontSize: 15
+    }
+  }, "Annuler") : React.createElement("button", {
     className: "btn-ghost btn-block",
     onClick: onLogout,
     style: {
-      marginTop: 6,
+      marginTop: 8,
       fontSize: 13
     }
   }, "Se d\xE9connecter")));
@@ -28664,6 +28761,12 @@ function ClosurePage({
   const notPassed = visible.filter(o => !statusMap[o.orderId]?.passed);
   const passed = visible.filter(o => statusMap[o.orderId]?.passed);
   const handleCloseDay = async () => {
+    const whoName = await kbConfirmWho(session, 'Clôturer la distribution');
+    if (!whoName) return;
+    session = {
+      ...session,
+      name: whoName
+    };
     setClosing(true);
     setProgress({
       done: 0,
@@ -49289,7 +49392,7 @@ function PrepaDuJourPage({
       dolly: {}
     });
   };
-  const closeDay = () => {
+  const closeDay = async () => {
     if (!globalProg.allDone) {
       showToast(`Termine toutes les références d'abord (${globalProg.d}/${globalProg.t})`);
       return;
@@ -49299,6 +49402,7 @@ function PrepaDuJourPage({
       setCloseBlock(true);
       return;
     }
+    if (!(await kbConfirmWho(session, 'Clôturer la prépa'))) return;
     const rolls = {};
     Object.entries(rollSites).forEach(([s, v]) => {
       rolls[s] = v.rolls;
@@ -71871,6 +71975,8 @@ function PdpReturnsPage({
       showToast("Rien de traité aujourd'hui");
       return;
     }
+    const whoName = await kbConfirmWho(session, 'Valider les retours PDP');
+    if (!whoName) return;
     setBusy(true);
     try {
       const day = todayKey();
@@ -71890,7 +71996,7 @@ function PdpReturnsPage({
       const ok = !!(r && r.ok);
       await storage.setDoc('pdp_treatments', '_valid_' + day, {
         id: '_valid_' + day,
-        by: session.name,
+        by: whoName,
         at: now(),
         count: B.treatedToday.length,
         mailOk: ok,
@@ -89888,16 +89994,18 @@ function RungisRetoursView({
   };
   const deposit = async () => {
     if (!confirm(`Tu as déposé ${nDepoItems} produit${nDepoItems > 1 ? 's' : ''} à l'entrepôt (PDP) ?\nLa prépa est prévenue et doit les traiter.`)) return;
+    const whoName = await kbConfirmWho(session, 'Déposé à PDP');
+    if (!whoName) return;
     setBusy(true);
     try {
       for (const r of B.verifiedManual) await storage.setDoc('pdp_returns', r.id, {
         status: 'deposited',
-        depositedBy: session.name,
+        depositedBy: whoName,
         depositedAt: now()
       });
       for (const f of B.verifiedOrders) await pickupSet(f, {
         pdpDepositedAt: now(),
-        pdpDepositedBy: session.name
+        pdpDepositedBy: whoName
       });
       kbCelebrate({
         title: 'Déposé à l\'entrepôt 🏭',
@@ -110171,6 +110279,27 @@ function App() {
       setSession(upd);
     }
   };
+  const [whoAsk, setWhoAsk] = React.useState(null);
+  React.useEffect(() => {
+    window.__kbAskWho = reason => new Promise(resolve => setWhoAsk({
+      reason,
+      resolve
+    }));
+    return () => {
+      if (window.__kbAskWho) delete window.__kbAskWho;
+    };
+  }, []);
+  const whoDone = r => {
+    const a = whoAsk;
+    setWhoAsk(null);
+    unlockIdle(r);
+    if (a) a.resolve(r && r.name || session && session.name || '—');
+  };
+  const whoCancel = () => {
+    const a = whoAsk;
+    setWhoAsk(null);
+    if (a) a.resolve(null);
+  };
   React.useEffect(() => {
     if (!session) return;
     const touch = () => {
@@ -110414,6 +110543,17 @@ function App() {
     onLogin: handleLogin
   });
   const overlay = (() => {
+    if (whoAsk && session && !session.isMaster) return React.createElement(KbIdleLockOverlay, {
+      key: "who",
+      session: session,
+      reason: whoAsk.reason,
+      onUnlock: whoDone,
+      onCancel: whoCancel,
+      onLogout: () => {
+        whoCancel();
+        handleLogout();
+      }
+    });
     if (idleLock && staffRole) return React.createElement(KbIdleLockOverlay, {
       session: session,
       onUnlock: unlockIdle,
@@ -110543,7 +110683,9 @@ function App() {
         gap: 6,
         alignItems: 'center'
       }
-    }, React.createElement(MasterViewSwitcher, null), React.createElement("button", {
+    }, React.createElement(KbWhoBadge, {
+      session: effSession
+    }), React.createElement(MasterViewSwitcher, null), React.createElement("button", {
       className: "btn-ghost",
       onClick: handleLogout,
       style: {
@@ -110606,7 +110748,9 @@ function App() {
         gap: 6,
         alignItems: 'center'
       }
-    }, React.createElement(MasterViewSwitcher, null), React.createElement("button", {
+    }, React.createElement(KbWhoBadge, {
+      session: effSession
+    }), React.createElement(MasterViewSwitcher, null), React.createElement("button", {
       className: "btn-ghost",
       onClick: handleLogout,
       style: {
@@ -110807,7 +110951,9 @@ function App() {
       setActiveDay(null);
       window.location.reload();
     }
-  }, "\u21A9 Aujourd'hui"), React.createElement("span", {
+  }, "\u21A9 Aujourd'hui"), React.createElement(KbWhoBadge, {
+    session: effSession
+  }), React.createElement("span", {
     className: "kb-vs-top",
     style: {
       display: 'contents'

@@ -790,7 +790,7 @@
     //   posés côté serveur (Cloud Functions kbgLogin / kbgClaimAdmin), contrôlés par les règles Firestore.
     // V9.43 : déconnexion auto après 60 min sans interaction (comme l'appli réception).
     const INACTIVITY_MS = 60 * 60 * 1000; // 60 min
-    const KB_IDLE_LOCK_MS = 60 * 60 * 1000; // V10.89 — prépa/distrib : code redemandé après 1 h sans activité (avant : 10 min)
+    const KB_IDLE_LOCK_MS = 3 * 60 * 1000; // V12.21 — prépa/distrib : verrou après 3 min sans toucher (postes partagés ; V10.89 : 1 h)
     const PREPARATEURS = ['Robin', 'Diana', 'Mamadou', 'Hamidou', 'Tom', 'Norman', 'Marjorie'];
     const SITES = ["BAR","BIC","BOR","CES","CHA","DOM","FOR","LIL","NCA","NCC","PAD","PDC","PDP","ROB","ROM","STB","TOL"];
     // Nom long de chaque local — pour les mails CLIENTS (le code court "PDP" est incompréhensible
@@ -825,7 +825,13 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.20';
+    const APP_VERSION = 'V12.21';
+    // V12.21 — (09/12/2026) POSTES PARTAGÉS : « qui fait quoi » juste (demande Henry : tablettes passées sans changer de code →
+    //   travail compté au mauvais nom). • Prépa / MU / distrib (pas master) : écran verrouillé après 3 min sans toucher
+    //   (avant 1 h) ; pavé de code plein écran ; même code = on reprend, code d'un collègue = la session passe à son nom.
+    //   • Nom en GROS + couleur de la personne dans l'en-tête, bouton « 👤 Changer de personne ».
+    //   • Code redemandé (même sans verrou) pour : clôturer la prépa, clôturer la distrib, « 🏭 déposé à PDP » (chauffeur),
+    //   valider le traitement des retours PDP. Master et vue master : jamais demandé.
     // V12.20 — (09/12/2026) RETOURS PDP (demande Henry). • Rolls / dollies / cagettes vides (pas les consignes) : la boutique
     //   demande l'ENLÈVEMENT sans quantité (cases à cocher), le chauffeur indique ce qu'il a pris (−/+ sans maximum) ;
     //   rien pris = la demande reste. Doc pdp_returns : noQty:true, askTypes:['roll','dolly','cagette'].
@@ -2243,6 +2249,26 @@
       return m.replace(/^Firebase:\s*/, '');
     }
     // Code perso → jeton signé serveur (rôle distrib / prep)
+    // V12.21 — « C'est bien toi ? » : code redemandé avant une action qui engage quelqu'un (postes partagés).
+    //   Renvoie le nom de la personne qui a tapé son code (la session passe à son nom si c'est un collègue), ou null si annulé.
+    async function kbConfirmWho(session, reason) {
+      if (!session || session.isMaster || session._masterView) return (session && session.name) || '—';
+      if (typeof window.__kbAskWho !== 'function') return session.name;
+      return await window.__kbAskWho(reason || '');
+    }
+    const KB_WHO_COLORS = ['#1565c0', '#2e7d32', '#6a1b9a', '#c62828', '#ef6c00', '#00838f', '#ad1457', '#4e342e', '#283593', '#558b2f'];
+    function kbWhoColor(name) { let h = 0; String(name || '').split('').forEach(c => { h = (h * 31 + c.charCodeAt(0)) >>> 0; }); return KB_WHO_COLORS[h % KB_WHO_COLORS.length]; }
+    // V12.21 — nom de la personne connectée, en gros, + « Changer de personne »
+    function KbWhoBadge({ session }) {
+      if (!session || session.isMaster || session._masterView) return null;
+      const c = kbWhoColor(session.name);
+      return (
+        <button type="button" onClick={() => { if (typeof window.__kbAskWho === 'function') window.__kbAskWho('switch'); }}
+          title="Changer de personne" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 12px', borderRadius: 999, border: 'none', background: c, color: '#fff', fontSize: 17, fontWeight: 800, maxWidth: 230, cursor: 'pointer' }}>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>👤 {String(session.name || '').split(' ')[0]}</span>
+          <span style={{ fontSize: 11, fontWeight: 700, opacity: .9, whiteSpace: 'nowrap' }}>· changer</span>
+        </button>);
+    }
     async function kbStaffLogin(code, role, site) {
       const r = await kbCallable('kbgLogin')({ code, role, site });
       await window.__firebase.signInWithCustomToken(fb.auth, r.data.token);
@@ -5369,35 +5395,50 @@
     // LOGIN avec sélection du rôle
     // ============================================================
     // V10.02 (+) — écran de verrouillage après 10 min d'inactivité (prépa / distrib). L'écran en dessous reste tel quel.
-    function KbIdleLockOverlay({ session, onUnlock, onLogout }) {
+    // V12.21 — pavé de code plein écran : verrou (3 min), « Changer de personne », ou action qui engage quelqu'un (reason).
+    function KbIdleLockOverlay({ session, onUnlock, onLogout, reason, onCancel }) {
       const [code, setCode] = React.useState('');
       const [busy, setBusy] = React.useState(false);
       const [err, setErr] = React.useState('');
-      const ref = React.useRef(null);
-      React.useEffect(() => { try { ref.current && ref.current.focus(); } catch (_) {} }, []);
-      const submit = async () => {
-        const c = String(code || '').trim();
+      const isPdp = session.role === 'pdp';
+      const submit = async (cc) => {
+        const c = String(cc != null ? cc : code || '').trim();
         if (!c) { setErr('Entre ton code personnel.'); return; }
         setBusy(true); setErr('');
         try {
-          const r = await kbStaffLogin(c, session.role === 'prep' ? 'prep' : 'distrib', session.role === 'distrib' ? session.site : undefined);
+          const r = await kbStaffLogin(c, session.role === 'distrib' ? 'distrib' : 'prep', session.role === 'distrib' ? session.site : undefined);
           setCode(''); setBusy(false);
-          if (r.kbRole === 'pdp') { onLogout(); return; } // code chauffeur : on repasse par l'écran de connexion
+          if (isPdp && r.kbRole !== 'pdp') { setErr('Ce code n\'est pas un code chauffeur.'); return; }
+          if (!isPdp && r.kbRole === 'pdp') { onLogout(); return; } // code chauffeur sur un poste prépa : on repasse par la connexion
           onUnlock(r);
         } catch (e) { setBusy(false); setCode(''); setErr(kbErrMsg(e)); }
       };
+      React.useEffect(() => {
+        const onKey = (e) => { if (busy) return; if (/^[0-9]$/.test(e.key)) setCode(v => (v + e.key).slice(0, 12)); else if (e.key === 'Backspace') setCode(v => v.slice(0, -1)); else if (e.key === 'Enter') submit(); else if (e.key === 'Escape' && onCancel) onCancel(); };
+        window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey);
+      });
+      const sw = reason === 'switch', act = reason && !sw;
+      const col = kbWhoColor(session.name);
+      const key = (k) => ({ width: '100%', height: 64, fontSize: 28, fontWeight: 800, borderRadius: 14, border: '2px solid #cfd8dc', background: k === 'ok' ? '#2e7d32' : '#fff', color: k === 'ok' ? '#fff' : '#111' });
+      const press = (k) => { if (busy) return; setErr(''); if (k === 'del') setCode(v => v.slice(0, -1)); else if (k === 'ok') submit(); else setCode(v => (v + k).slice(0, 12)); };
       return (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(20,30,20,.92)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16 }}>
-          <div style={{ background: '#fff', borderRadius: 18, padding: '22px 20px', width: '100%', maxWidth: 380, textAlign: 'center', boxShadow: '0 10px 40px rgba(0,0,0,.4)' }}>
-            <div style={{ fontSize: 46, lineHeight: 1 }}>🔒</div>
-            <div style={{ fontSize: 20, fontWeight: 700, marginTop: 6 }}>Qui est là ?</div>
-            <div style={{ fontSize: 13, color: 'var(--ink-mute)', margin: '6px 0 14px' }}>1 h sans activité. Connecté : <b>{session.name}</b>{session.role === 'distrib' && session.site ? ` · ${session.site}` : ''}.<br />Entre <b>ton</b> code personnel pour continuer.</div>
-            <input ref={ref} type="password" inputMode="numeric" autoComplete="off" value={code} onChange={e => setCode(e.target.value)}
-              onKeyDown={e => { if (e.key === 'Enter') submit(); }} placeholder="Code personnel"
-              style={{ width: '100%', boxSizing: 'border-box', fontSize: 22, textAlign: 'center', letterSpacing: 4, padding: '12px 10px', borderRadius: 12, border: '2px solid var(--line)' }} />
-            {err && <div style={{ color: 'var(--danger)', fontSize: 13, fontWeight: 600, marginTop: 8 }}>{err}</div>}
-            <button className="btn-primary btn-block" disabled={busy} onClick={submit} style={{ marginTop: 12, fontSize: 17, padding: 12 }}>{busy ? 'Vérification…' : '✓ Continuer'}</button>
-            <button className="btn-ghost btn-block" onClick={onLogout} style={{ marginTop: 6, fontSize: 13 }}>Se déconnecter</button>
+        <div style={{ position: 'fixed', inset: 0, zIndex: 3000, background: 'rgba(20,30,20,.94)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12 }}>
+          <div style={{ background: '#fff', borderRadius: 20, padding: '18px 16px', width: '100%', maxWidth: 380, textAlign: 'center', boxShadow: '0 10px 40px rgba(0,0,0,.4)' }}>
+            <div style={{ fontSize: 40, lineHeight: 1 }}>{act ? '✋' : sw ? '👤' : '🔒'}</div>
+            <div style={{ fontSize: 21, fontWeight: 800, marginTop: 4 }}>{act ? 'C\'est qui ?' : sw ? 'Changer de personne' : 'Qui est là ?'}</div>
+            <div style={{ fontSize: 14, color: 'var(--ink-soft)', margin: '4px 0 8px', lineHeight: 1.35 }}>
+              {act ? <><b>{reason}</b> : tape TON code, c'est ton nom qui sera noté.</> : sw ? 'Tape ton code : la tablette passe à ton nom.' : '3 min sans toucher l\'écran. Tape TON code pour continuer.'}
+              <span style={{ display: 'block', marginTop: 4 }}>Connecté : <b style={{ color: col }}>{session.name}</b>{session.role === 'distrib' && session.site ? ` · ${session.site}` : ''}</span>
+            </div>
+            <div style={{ fontSize: 30, letterSpacing: 10, minHeight: 44, fontWeight: 800, border: '2px solid var(--line)', borderRadius: 12, padding: '4px 0', marginBottom: 8 }}>{'•'.repeat(code.length) || <span style={{ fontSize: 15, letterSpacing: 0, color: 'var(--ink-mute)', fontWeight: 600 }}>code personnel</span>}</div>
+            {err && <div style={{ color: 'var(--danger)', fontSize: 14, fontWeight: 700, marginBottom: 6 }}>{err}</div>}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'del', '0', 'ok'].map(k => (
+                <button key={k} type="button" disabled={busy} onClick={() => press(k)} style={key(k)}>{k === 'del' ? '⌫' : k === 'ok' ? (busy ? '…' : '✓') : k}</button>))}
+            </div>
+            {onCancel
+              ? <button className="btn-ghost btn-block" onClick={onCancel} style={{ marginTop: 8, fontSize: 15 }}>Annuler</button>
+              : <button className="btn-ghost btn-block" onClick={onLogout} style={{ marginTop: 8, fontSize: 13 }}>Se déconnecter</button>}
           </div>
         </div>
       );
@@ -15799,6 +15840,9 @@
       const passed = visible.filter(o => statusMap[o.orderId]?.passed);
 
       const handleCloseDay = async () => {
+        const whoName = await kbConfirmWho(session, 'Clôturer la distribution'); // V12.21
+        if (!whoName) return;
+        session = { ...session, name: whoName };
         setClosing(true);
         setProgress({ done: 0, total: notPassed.length });
         try {
@@ -25380,7 +25424,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       dolly: {}
     });
   };
-  const closeDay = () => {
+  const closeDay = async () => {
     if (!globalProg.allDone) {
       showToast(`Termine toutes les références d'abord (${globalProg.d}/${globalProg.t})`);
       return;
@@ -25391,6 +25435,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       setCloseBlock(true);
       return;
     }
+    if (!(await kbConfirmWho(session, 'Clôturer la prépa'))) return; // V12.21
     const rolls = {};
     Object.entries(rollSites).forEach(([s, v]) => {
       rolls[s] = v.rolls;
@@ -35684,6 +35729,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         const pend = B.treatManual.length + B.treatLines.length; // V11.43
         if (pend) { showToast(`Encore ${pend} retour(s) à traiter`); return; }
         if (!B.treatedToday.length) { showToast("Rien de traité aujourd'hui"); return; }
+        const whoName = await kbConfirmWho(session, 'Valider les retours PDP'); // V12.21
+        if (!whoName) return;
         setBusy(true);
         try {
           const day = todayKey();
@@ -35691,7 +35738,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           const att = restock.length ? kbPdpRestockXlsx(day, restock) : null; // V11.43 — ancien site : feuille à reporter sur la feuille de stock (nouveau site : PDV plus tard)
           const r = await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: KB_PDP_RECAP_TO, subject: `↩️ Retours PDP traités ${formatDateShort(day)} · ${B.treatedToday.length} produit(s)${restock.length ? ` · 🛒 ${restock.reduce((t, x) => t + (x.qty || 1), 0)} à remettre en stock` : ''}`, ...(att ? { attachment: att } : {}), htmlBody: kbPdpRecapHtml(day, B.treatedToday, session.name) + (att ? `<div style="font-family:Arial;max-width:600px;margin-top:10px;background:#2e7d32;color:#fff;border-radius:12px;padding:14px 18px;font-size:18px;font-weight:900">📎 Feuille « À remettre dans le stock » jointe (${restock.length} ligne(s))<div style="font-size:14px;font-weight:400">Ancien site : à reporter sur la feuille de stock. Nouveau site : remise en vente via PDV (à venir).</div></div>` : ''), body: B.treatedToday.map(x => `- ${x.produit} (${x.site}) x${x.qty} → ${KB_DEST_UI[x.destination] ? KB_DEST_UI[x.destination].label : x.destination}${x.dlc ? ' · DLC ' + formatDateShort(x.dlc) : ''}`).join('\n') });
           const ok = !!(r && r.ok);
-          await storage.setDoc('pdp_treatments', '_valid_' + day, { id: '_valid_' + day, by: session.name, at: now(), count: B.treatedToday.length, mailOk: ok, mailErr: ok ? '' : String((r && r.error) || '') });
+          await storage.setDoc('pdp_treatments', '_valid_' + day, { id: '_valid_' + day, by: whoName, at: now(), count: B.treatedToday.length, mailOk: ok, mailErr: ok ? '' : String((r && r.error) || '') });
           if (ok) kbCelebrate({ title: 'Retours PDP validés 🎉', sub: 'Récap envoyé à Raimbaud et Henry' }); else showToast('⚠️ Mail non envoyé : ' + ((r && r.error) || 'erreur'));
         } catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
       };
@@ -41697,10 +41744,12 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       // ── 🏭 déposé à l'entrepôt ──
       const deposit = async () => {
         if (!confirm(`Tu as déposé ${nDepoItems} produit${nDepoItems > 1 ? 's' : ''} à l'entrepôt (PDP) ?\nLa prépa est prévenue et doit les traiter.`)) return;
+        const whoName = await kbConfirmWho(session, 'Déposé à PDP'); // V12.21
+        if (!whoName) return;
         setBusy(true);
         try {
-          for (const r of B.verifiedManual) await storage.setDoc('pdp_returns', r.id, { status: 'deposited', depositedBy: session.name, depositedAt: now() });
-          for (const f of B.verifiedOrders) await pickupSet(f, { pdpDepositedAt: now(), pdpDepositedBy: session.name });
+          for (const r of B.verifiedManual) await storage.setDoc('pdp_returns', r.id, { status: 'deposited', depositedBy: whoName, depositedAt: now() });
+          for (const f of B.verifiedOrders) await pickupSet(f, { pdpDepositedAt: now(), pdpDepositedBy: whoName });
           kbCelebrate({ title: 'Déposé à l\'entrepôt 🏭', sub: 'Merci ' + (String(session.name || '').split(' ')[0] || '') + ' ! La prépa prend le relais.' });
         } catch (e) { denied(e); } finally { setBusy(false); }
       };
@@ -48929,6 +48978,14 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
           setSession(upd);
         }
       };
+      // V12.21 — code redemandé (« Changer de personne » ou action qui engage quelqu'un) : même écran que le verrou
+      const [whoAsk, setWhoAsk] = React.useState(null); // { reason, resolve }
+      React.useEffect(() => {
+        window.__kbAskWho = (reason) => new Promise(resolve => setWhoAsk({ reason, resolve }));
+        return () => { if (window.__kbAskWho) delete window.__kbAskWho; };
+      }, []);
+      const whoDone = (r) => { const a = whoAsk; setWhoAsk(null); unlockIdle(r); if (a) a.resolve((r && r.name) || (session && session.name) || '—'); };
+      const whoCancel = () => { const a = whoAsk; setWhoAsk(null); if (a) a.resolve(null); };
 
       // Rafraîchit lastSeen et décide quand redemander « tu es bien X ? ».
       // On redemande au plus une fois toutes les ~18h d'usage, et seulement
@@ -49139,6 +49196,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
 
       // Overlays plein écran, priorité : confirmation prénom → push → relance bloquante
       const overlay = (() => {
+        if (whoAsk && session && !session.isMaster) return <KbIdleLockOverlay key="who" session={session} reason={whoAsk.reason} onUnlock={whoDone} onCancel={whoCancel} onLogout={() => { whoCancel(); handleLogout(); }} />;
         if (idleLock && staffRole) return <KbIdleLockOverlay session={session} onUnlock={unlockIdle} onLogout={() => { setIdleLock(false); handleLogout(); }} />;
         if (confirmName) {
           return <ConfirmNameOverlay session={session} onYes={confirmIdentityYes} onNo={confirmIdentityNo} />;
@@ -49208,7 +49266,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
                 <strong>🚚 Rungis <span className="ver-badge">{APP_VERSION}</span></strong>
                 <small>{effSession.name} · {formatDateFR()}</small>
               </div>
-              <div className="topbar-actions" style={{display:'flex',gap:6,alignItems:'center'}}><MasterViewSwitcher /><button className="btn-ghost" onClick={handleLogout} style={{fontSize:13}}>Sortir</button></div>
+              <div className="topbar-actions" style={{display:'flex',gap:6,alignItems:'center'}}><KbWhoBadge session={effSession} /><MasterViewSwitcher /><button className="btn-ghost" onClick={handleLogout} style={{fontSize:13}}>Sortir</button></div>
             </div>
             {effSession._masterView && <div style={{margin:'8px 12px 0',padding:'8px 12px',borderRadius:10,background:'#fff3e0',border:'2px solid #ef6c00',fontSize:14,fontWeight:700,color:'#8a4b00'}}>👁️ Vue master : tu vois exactement l'écran du chauffeur. Attention, ce que tu valides ici est enregistré à ton nom.</div>}
             <RungisDriverHome session={effSession} />
@@ -49237,6 +49295,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
                 <small>{effSession.name} · {formatDateFR()}</small>
               </div>
               <div className="topbar-actions" style={{display:'flex',gap:6,alignItems:'center'}}>
+                <KbWhoBadge session={effSession} />
                 <MasterViewSwitcher />
                 <button className="btn-ghost" onClick={handleLogout} style={{fontSize:13}}>Sortir</button>
               </div>
@@ -49327,6 +49386,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
                   ↩ Aujourd'hui
                 </button>
               )}
+              <KbWhoBadge session={effSession} />
               <span className="kb-vs-top" style={{display:'contents'}}><MasterViewSwitcher /></span>
               {/* V11.31 — Master (vue master ET vue distrib) : choisir le JOUR de distribution affiché (ex. commande test pour le 18) */}
               {session.isMaster && (
