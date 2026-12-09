@@ -825,7 +825,16 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.18';
+    const APP_VERSION = 'V12.19';
+    // V12.19 — (09/12/2026) DERNIÈRE MINUTE EN CAGETTE ND + RÉCEPTION PARTIELLE (demande Henry : « 4 poulets sur 6 → aux meilleurs
+    //   clients », « l'info casier en prépa mais à mettre en cagette ND »). • Prépa : les dernières minutes restent listées par
+    //   casier (= quel client) avec la consigne « → tout dans la cagette ND du lieu ». • Distrib : ✅ Arrivé demande COMBIEN ;
+    //   s'il en manque, l'appli répartit dans l'ordre : nouveau client (1re/2e commande) → client déjà privé d'une dernière
+    //   minute dans les 30 jours → CA sur 12 mois → nombre de commandes sur 12 mois → n° de casier ; la boutique corrige avec −/+.
+    //   Facturé = ce qui est donné (lmadd / retrait des manquants pour un 🟣). Clients privés notés dans recep (prives) pour la
+    //   règle des 30 jours. • Fiche et liste clients : « 🥬 cagette ND » (plus de rangement casier) ; « ✓ Parti » demande si la
+    //   dernière minute a été donnée. • Chargement Mongo (master) : chaque commande reçoit rk = [CA 12 mois en centimes, nb
+    //   commandes 12 mois] calculé depuis ca_history (détail clients par lieu). Sans rk (chargé avant V12.19) : nouveau → privé → casier.
     // V12.18 — (09/12/2026) DERNIÈRE MINUTE : RÉCEPTION OBLIGATOIRE EN DISTRIB (demande Henry, raclette du 09/12 en « pas arrivé »
     //   la veille → donnée gratuitement). • Prépa : plus de question « est-il ARRIVÉ ? » au ✓ Fait d'un 🟣 (V12.16) : le produit
     //   arrive le lendemain, il reste « certain » donc facturé. Le bouton « ❌ Pas arrivé » de l'onglet Dernière minute reste.
@@ -2357,14 +2366,48 @@
     // lignes déclarées « pas arrivé » retirées de l'attribution (rien à ranger, rien à donner)
     function kbLmAttrRecep(attr, acks, site) {
       const ko = new Set(attr.lines.filter(l => { const a = kbRecepGet(acks, site, l.id); return a && a.arrived === false; }).map(l => l.id));
-      if (!ko.size) return attr;
-      const byClient = {};
-      Object.entries(attr.byClient).forEach(([k, arr]) => { const a = arr.filter(x => !ko.has(x.lmId)); if (a.length) byClient[k] = a; });
-      return { lines: attr.lines.filter(l => !ko.has(l.id)), byClient, left: attr.left.filter(x => !ko.has(x.lmId)) };
+      // V12.19 — réception partielle : alloc { client: quantité donnée }
+      const al = {}; attr.lines.forEach(l => { const a = kbRecepGet(acks, site, l.id); if (a && a.arrived && a.alloc) al[l.id] = a.alloc; });
+      if (!ko.size && !Object.keys(al).length) return attr;
+      const byClient = {}, tot = {};
+      Object.entries(attr.byClient).forEach(([k, arr]) => {
+        const a = arr.filter(x => !ko.has(x.lmId)).map(x => al[x.lmId] ? { ...x, qty: Math.max(0, Math.min(Number(x.qty) || 0, Number(al[x.lmId][k]) || 0)) } : x).filter(x => x.qty > 0);
+        a.forEach(x => { tot[x.lmId] = (tot[x.lmId] || 0) + x.qty; });
+        if (a.length) byClient[k] = a;
+      });
+      return { lines: attr.lines.filter(l => !ko.has(l.id)).map(l => al[l.id] ? { ...l, total: tot[l.id] || 0 } : l), byClient, left: attr.left.filter(x => !ko.has(x.lmId) && !al[x.lmId]) };
     }
+    // V12.19 — ordre de priorité quand il en manque : nouveau → privé récemment → CA 12 mois → nb commandes → casier
+    function kbLmPrioSort(rows, prives) {
+      const P = prives || new Set();
+      const isNew = o => !!(o && (o.newClient || (Array.isArray(o.rk) && Number(o.rk[1]) < 2)));
+      const rk = (o, i) => (o && Array.isArray(o.rk) ? Number(o.rk[i]) || 0 : 0);
+      return [...rows].sort((a, b) => (isNew(b.o) - isNew(a.o)) || (P.has(String(b.o && b.o.consumerId)) - P.has(String(a.o && a.o.consumerId)))
+        || (rk(b.o, 0) - rk(a.o, 0)) || (rk(b.o, 1) - rk(a.o, 1)) || casCmp(kbCasiersOf(a.o || {})[0] || 'ZZZ', kbCasiersOf(b.o || {})[0] || 'ZZZ'));
+    }
+    function kbLmGreedy(rows, n) { let left = Math.max(0, n); const al = {}; rows.forEach(r => { const g = Math.min(r.need, left); al[r.k] = g; left -= g; }); return al; }
     function kbLmPending(attr, acks, site) { return attr.lines.filter(l => !kbRecepGet(acks, site, l.id)); }
     // « pas arrivé » noté en prépa mais produit reçu en boutique (ligne ✅ Arrivé) → plus de bandeau « non facturé »
-    function kbKoRows(o, arrivedLines) { return (o.removed || []).filter(r => r._lmKo && !(arrivedLines || []).some(l => kbLmMatch(l, r))); }
+    function kbKoRows(o, arrivedLines) {
+      const k = kbClientKey(o);
+      return (o.removed || []).filter(r => r._lmKo && !(arrivedLines || []).some(l => kbLmMatch(l, r) && (!l._alloc || (Number(l._alloc[k]) || 0) > 0)));
+    }
+    // V12.19 — rang client depuis ca_history (siteDetailJ.cl[consumerId] = [centimes, nb commandes, manquants]) sur 12 mois
+    async function kbRankAttach(orders, dayKey) {
+      try {
+        const from = addDays(dayKey, -365), to = addDays(dayKey, -1), acc = {};
+        const docs = await storage.getAll('ca_history');
+        for (const d of (docs || [])) {
+          const id = String(d.id || d.date || ''); if (!(id >= from && id <= to)) continue;
+          const sd = kbDocJ(d, 'siteDetailJ'); if (!sd) continue;
+          for (const v of Object.values(sd)) for (const [cid, x] of Object.entries((v && v.cl) || {})) {
+            const a = acc[cid] || (acc[cid] = [0, 0]); a[0] += Number(x && x[0]) || 0; a[1] += Number(x && x[1]) || 0;
+          }
+        }
+        let n = 0; (orders || []).forEach(o => { const a = acc[String(o.consumerId || '')]; o.rk = a ? [Math.round(a[0]), a[1]] : [0, 0]; n++; });
+        return n;
+      } catch (e) { console.warn('kbRankAttach', e); return 0; }
+    }
     function kbIsSecure() { const c = window.__kbClaims; return !!(c && (c.admin === true || c.kbSecure === true)); }
     function kbSessionMatchesClaims(sess) {
       const c = window.__kbClaims;
@@ -7396,7 +7439,8 @@
       const showToast = React.useContext(ToastContext);
       const lmAttr = React.useMemo(() => kbLmAttrRecep(lmAttrAll, lmDone, currentSite), [lmAttrAll, lmDone, currentSite]);
       const lmPending = React.useMemo(() => isClosed ? [] : kbLmPending(lmAttrAll, lmDone, currentSite), [lmAttrAll, lmDone, currentSite, isClosed]);
-      const lmArrived = React.useMemo(() => lmAttrAll.lines.filter(l => { const a = kbRecepGet(lmDone, currentSite, l.id); return a && a.arrived; }), [lmAttrAll, lmDone, currentSite]);
+      const lmArrived = React.useMemo(() => lmAttrAll.lines.map(l => { const a = kbRecepGet(lmDone, currentSite, l.id); return a && a.arrived ? { ...l, _alloc: a.alloc || null } : null; }).filter(Boolean), [lmAttrAll, lmDone, currentSite]);
+      const [recepQty, setRecepQty] = React.useState(null); // V12.19 — { line, rows, n, al, prives }
       const recepBlock = () => {
         if (!lmPending.length) return false;
         alert(`📦 Réception dernière minute à faire d'abord\n\n${lmPending.map(l => '• ' + kbProdName(l.produit) + ' ×' + l.total).join('\n')}\n\nDis en haut de la liste si chaque produit est ✅ arrivé ou ❌ pas arrivé : c'est ce qui décide de la FACTURATION des clients.`);
@@ -7404,7 +7448,7 @@
       };
       const lmAddWrite = async (day, k, items, who, at) => storage.setDoc(`day_${day}_lmdone`, ('lmadd|' + encodeURIComponent(String(k))).slice(0, 700),
         { kind: 'lmadd', orderIds: String(k).split('|'), items, done: items.length > 0, by: who, at, auto: 'reception' }, { replace: true });
-      const lmAddItems = (arr, acks, extraId, dropId) => arr.filter(x => !x.certain && x.lmId !== dropId && (x.lmId === extraId || (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived))
+      const lmAddItems = (arr, acks) => arr.filter(x => !x.certain && (kbRecepGet(acks, currentSite, x.lmId) || {}).arrived)
         .map(p => ({ productId: String(p.productId || ''), produit: p.produit || '', producteur: p.producteur || '', qty: Number(p.qty) || 1 }));
       const lmRefundIds = (line) => {
         const out = [];
@@ -7414,42 +7458,66 @@
         }));
         return out;
       };
-      const setRecep = async (line, arrived) => {
+      // V12.19 — ✅ Arrivé : demande combien ; s'il en manque, répartition aux meilleurs clients (modifiable)
+      const recepRows = (line) => {
+        const byKey = {}; visible.forEach(o => { byKey[kbClientKey(o)] = o; });
+        return Object.entries(lmAttrAll.byClient).map(([k, arr]) => ({ k, o: byKey[k], need: arr.filter(x => x.lmId === line.id).reduce((t, x) => t + (Number(x.qty) || 0), 0) })).filter(r => r.need > 0 && r.o);
+      };
+      const askArrived = async (line) => {
         if (isClosed) return;
-        const nCli = Object.values(lmAttrAll.byClient).filter(arr => arr.some(x => x.lmId === line.id)).length;
-        const msg = arrived
-          ? `✅ « ${kbProdName(line.produit)} » ×${line.total} est bien ARRIVÉ ?\n\nIl sera donné et FACTURÉ aux ${nCli} client(s) prévus.\nS'il en manque pour un client : retire-le dans sa fiche.`
-          : `❌ « ${kbProdName(line.produit)} » n'est PAS arrivé ?\n\nNon donné et NON FACTURÉ aux ${nCli} client(s) prévus.`;
-        if (!window.confirm(msg)) return;
-        const day = activeDay(), who = (session && session.name) || 'distrib', at = new Date().toISOString();
-        const acks2 = { ...lmDone, [kbRecepId(currentSite, line.id)]: { done: true, arrived: !!arrived } };
+        const day = activeDay(), prives = new Set();
         try {
-          await storage.setDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id), { done: true, arrived: !!arrived, site: currentSite, lineId: String(line.id),
-            produit: line.produit || '', producteur: line.producteur || '', productId: String(line.productId || ''), certain: !!line.certain, qty: Number(line.total) || 0, by: who, at }, { replace: true });
-          if (arrived && !line.certain) {
-            for (const [k, arr] of Object.entries(lmAttrAll.byClient)) if (arr.some(x => x.lmId === line.id)) await lmAddWrite(day, k, lmAddItems(arr, acks2, line.id), who, at);
-          }
-          if (!arrived && line.certain) {
+          const prev = await Promise.all(Array.from({ length: 30 }, (_, i) => storage.getAll(`day_${addDays(day, -(i + 1))}_lmdone`).catch(() => [])));
+          prev.flat().forEach(d => { if (String(d.id || '').startsWith('recep|') && Array.isArray(d.prives)) d.prives.forEach(c => prives.add(String(c))); });
+        } catch (_) {}
+        const rows = kbLmPrioSort(recepRows(line), prives);
+        const n = rows.reduce((t, r) => t + r.need, 0);
+        setRecepQty({ line, rows, n, max: n, al: kbLmGreedy(rows, n), prives });
+      };
+      const setRecep = async (line, arrived, alloc) => {
+        if (isClosed) return;
+        const rows = recepRows(line), need = rows.reduce((t, r) => t + r.need, 0);
+        const given = alloc ? rows.reduce((t, r) => t + (Number(alloc[r.k]) || 0), 0) : need;
+        const partial = !!alloc && given < need;
+        if (!arrived && !window.confirm(`❌ « ${kbProdName(line.produit)} » n'est PAS arrivé ?\n\nNon donné et NON FACTURÉ aux ${rows.length} client(s) prévus.`)) return;
+        const day = activeDay(), who = (session && session.name) || 'distrib', at = new Date().toISOString();
+        const prives = arrived ? rows.filter(r => (Number((alloc || {})[r.k] ?? r.need)) < r.need).map(r => String(r.o.consumerId || r.k)) : [];
+        const doc = { done: true, arrived: !!arrived, site: currentSite, lineId: String(line.id), produit: line.produit || '', producteur: line.producteur || '',
+          productId: String(line.productId || ''), certain: !!line.certain, qty: need, qtyArr: arrived ? given : 0, by: who, at, ...(partial ? { alloc, prives } : {}) };
+        const acks2 = { ...lmDone, [kbRecepId(currentSite, line.id)]: doc };
+        const attr2 = kbLmAttrRecep(lmAttrAll, acks2, currentSite);
+        try {
+          await storage.setDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id), doc, { replace: true });
+          if (!line.certain) {
+            // facturation : « Remettre » sur l'ancien site (lmadd) = ce qui est donné à chaque client
+            for (const r of rows) await lmAddWrite(day, r.k, lmAddItems(attr2.byClient[r.k] || [], acks2), who, at);
+          } else {
+            // 🟣 compté présent et facturé → retrait de ce qui n'est pas donné
             for (const { o, it, id } of lmRefundIds(line)) {
-              const q = Number(it.qty || it.quantity) || 1, cents = (it.consumer_price || 0) * q;
+              const k = kbClientKey(o), q0 = Number(it.qty || it.quantity) || 1;
+              const g = (attr2.byClient[k] || []).filter(x => x.lmId === line.id).reduce((t, x) => t + x.qty, 0);
+              const miss = arrived ? Math.max(0, q0 - g) : q0;
+              if (!miss) { await storage.deleteDoc(`day_${day}_refunds`, id).catch(() => {}); continue; }
+              const cents = (it.consumer_price || 0) * miss;
               await storage.setDoc(`day_${day}_refunds`, id, { orderId: o.orderId, productId: it.id || '', produit: it.produit, producteur: it.producteur || '',
-                client: o.name || displayName(o), email: o.email || '', site: o.site, qty: q, qtyLine: q, lineCents: cents, pct: 100, refundCents: cents, mode: 'total',
-                detail: 'Dernière minute pas arrivée (réception boutique)', status: 'a_qualifier', reason: '', createdBy: who, createdAt: at,
+                client: o.name || displayName(o), email: o.email || '', site: o.site, qty: miss, qtyLine: q0, lineCents: (it.consumer_price || 0) * q0, pct: 100, refundCents: cents, mode: 'total',
+                detail: 'Dernière minute ' + (arrived ? 'pas arrivée en entier' : 'pas arrivée') + ' (réception boutique)', status: 'a_qualifier', reason: '', createdBy: who, createdAt: at,
                 retourPdp: false, retourDlc: '', retWhy: 'absent', unit: 0, prepPct: 0, prepN: 0, dlc: '', onPrep: false, lmKo: true });
             }
           }
-          showToast(arrived ? `✅ ${kbProdName(line.produit)} arrivé · facturé aux clients` : `❌ ${kbProdName(line.produit)} pas arrivé · non facturé`);
+          setRecepQty(null);
+          showToast(arrived ? `✅ ${kbProdName(line.produit)} : ${given} donné(s) et facturé(s)${partial ? ` · ${need - given} non facturé(s)` : ''}` : `❌ ${kbProdName(line.produit)} pas arrivé · non facturé`);
         } catch (e) { alert('Enregistrement impossible : ' + (e.message || e)); }
       };
       const resetRecep = async (line, a) => {
         if (isClosed || !window.confirm(`↩ Modifier la réception de « ${kbProdName(line.produit)} » ?`)) return;
         const day = activeDay(), who = (session && session.name) || 'distrib', at = new Date().toISOString();
+        const acks2 = { ...lmDone }; delete acks2[kbRecepId(currentSite, line.id)];
+        const attr2 = kbLmAttrRecep(lmAttrAll, acks2, currentSite);
         try {
           await storage.deleteDoc(`day_${day}_lmdone`, kbRecepId(currentSite, line.id));
-          if (a.arrived && !line.certain) {
-            for (const [k, arr] of Object.entries(lmAttrAll.byClient)) if (arr.some(x => x.lmId === line.id)) await lmAddWrite(day, k, lmAddItems(arr, lmDone, null, line.id), who, at);
-          }
-          if (!a.arrived && line.certain) for (const { id } of lmRefundIds(line)) await storage.deleteDoc(`day_${day}_refunds`, id).catch(() => {});
+          if (!line.certain) { for (const r of recepRows(line)) await lmAddWrite(day, r.k, lmAddItems(attr2.byClient[r.k] || [], acks2), who, at); }
+          else for (const { id } of lmRefundIds(line)) await storage.deleteDoc(`day_${day}_refunds`, id).catch(() => {});
         } catch (e) { alert('Enregistrement impossible : ' + (e.message || e)); }
       };
 
@@ -7487,6 +7555,13 @@
         if (isClosed) return;
         const newPassed = !isPassed(order);
         if (newPassed && recepBlock()) return; // V12.18
+        if (newPassed) { // V12.19 — dernière minute pas encore donnée à ce client ?
+          const k = kbClientKey(order), lmIt = lmAttr.byClient[k] || [];
+          if (lmIt.length && !kbAckOk(lmDone, 'lm', k, lmIt)) {
+            if (!window.confirm(`🥬 Dernière minute à donner (cagette ND) :\n${lmIt.map(p => '• ' + (Number(p.qty) || 1) + ' × ' + kbProdName(p.produit)).join('\n')}\n\nOK = donné au client · Annuler = pas encore`)) return;
+            await kbAckSet('lm', k, lmIt, true, session.name);
+          }
+        }
         const ids = order._subOrderIds || [order.orderId];
         for (const id of ids) {
           await storage.setDoc(`day_${activeDay()}_statuses`, id, {
@@ -7570,7 +7645,7 @@
             <div style={{ border: '5px solid var(--danger)', borderRadius: 16, background: '#fff5f5', padding: '14px', boxShadow: 'var(--shadow-sm)' }}>
               <div style={{ fontSize: 22, fontWeight: 800, color: 'var(--danger)', lineHeight: 1.15 }}>📦 RÉCEPTION DERNIÈRE MINUTE — OBLIGATOIRE</div>
               <div style={{ fontSize: 15, fontWeight: 600, margin: '6px 0 10px', lineHeight: 1.35 }}>
-                Avant de servir les clients, dis pour <b>chaque produit</b> s'il est arrivé. <b>C'est la facturation :</b> ✅ arrivé = donné et facturé aux clients · ❌ pas arrivé = non donné, non facturé.
+                Avant de servir les clients, dis pour <b>chaque produit</b> s'il est arrivé et combien — tout va dans la <b>🥬 cagette ND</b>. <b>C'est la facturation :</b> ✅ arrivé = donné et facturé aux clients · ❌ pas arrivé = non donné, non facturé.
                 <span style={{ display: 'block', color: 'var(--danger)', marginTop: 4 }}>Tant que ce n'est pas fait, aucun client ne peut être validé.</span>
               </div>
               {lmPending.map(l => (
@@ -7579,19 +7654,55 @@
                   <span style={{ flex: '1 1 160px', minWidth: 0, fontSize: 19, fontWeight: 700, lineHeight: 1.2, overflowWrap: 'anywhere' }}>{kbProdName(l.produit)}
                     <span style={{ display: 'block', fontSize: 12, fontWeight: 700, color: 'var(--ink-soft)' }}>{l.certain ? '🟣 prévu en prépa' : '🚚 dispatch dernière minute'}</span></span>
                   <div style={{ display: 'flex', gap: 8, flex: '0 0 auto' }}>
-                    <button className="btn-primary" style={{ padding: '12px 14px', fontSize: 16, fontWeight: 800 }} onClick={() => setRecep(l, true)}>✅ Arrivé</button>
+                    <button className="btn-primary" style={{ padding: '12px 14px', fontSize: 16, fontWeight: 800 }} onClick={() => askArrived(l)}>✅ Arrivé</button>
                     <button className="btn-secondary" style={{ padding: '12px 14px', fontSize: 16, fontWeight: 800, color: 'var(--danger)', borderColor: 'var(--danger)' }} onClick={() => setRecep(l, false)}>❌ Pas arrivé</button>
                   </div>
                 </div>
               ))}
             </div>
           )}
+          {recepQty && (() => {
+            const R = recepQty, sum = R.rows.reduce((t, r) => t + (Number(R.al[r.k]) || 0), 0);
+            const setN = (n) => { n = Math.max(0, Math.min(R.max, n)); setRecepQty({ ...R, n, al: kbLmGreedy(R.rows, n) }); };
+            const setOne = (k, v, need) => setRecepQty({ ...R, al: { ...R.al, [k]: Math.max(0, Math.min(need, v)) } });
+            const stp = { width: 48, height: 48, fontSize: 24, fontWeight: 800, borderRadius: 10, border: '2px solid var(--line)', background: '#fff' };
+            return (
+              <div className="modal-backdrop" onClick={(e) => { if (e.target.className === 'modal-backdrop') setRecepQty(null); }}>
+                <div className="modal" style={{ maxWidth: 560 }}>
+                  <div className="modal-header"><h2 style={{ fontSize: 21 }}>✅ {kbProdName(R.line.produit)} — combien arrivés ?</h2><button className="modal-close" onClick={() => setRecepQty(null)}>×</button></div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12, justifyContent: 'center', margin: '6px 0 12px' }}>
+                    <button style={stp} onClick={() => setN(R.n - 1)}>−</button>
+                    <span style={{ fontSize: 34, fontWeight: 800, minWidth: 110, textAlign: 'center' }}>{R.n} / {R.max}</span>
+                    <button style={stp} onClick={() => setN(R.n + 1)}>+</button>
+                  </div>
+                  {R.n < R.max && <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8, lineHeight: 1.35 }}>Il en manque {R.max - R.n} : l'appli donne d'abord aux <b>nouveaux clients</b>, puis à ceux <b>déjà privés ce mois-ci</b>, puis aux <b>meilleurs clients</b> (CA et commandes sur 12 mois). Corrige avec − / + si besoin.</div>}
+                  <div style={{ maxHeight: '45vh', overflowY: 'auto', border: '1px solid var(--line)', borderRadius: 10 }}>
+                    {R.rows.map((r, i) => {
+                      const g = Number(R.al[r.k]) || 0, isNew = !!(r.o.newClient || (Array.isArray(r.o.rk) && Number(r.o.rk[1]) < 2)), priv = R.prives.has(String(r.o.consumerId));
+                      return (
+                        <div key={r.k} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', borderTop: i ? '1px solid var(--line)' : 'none', background: g >= r.need ? '#e8f5e9' : g > 0 ? '#fff8e1' : '#ffebee' }}>
+                          <span style={{ flex: 1, minWidth: 0 }}>
+                            <span style={{ display: 'block', fontSize: 16, fontWeight: 700, overflowWrap: 'anywhere' }}>{displayName(r.o)}{kbCasiersShown(r.o).length ? ` · 🧊 ${kbCasiersShown(r.o).join(' · ')}` : ''}</span>
+                            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink-soft)' }}>commandé {r.need}{isNew ? ' · 🆕 nouveau' : ''}{priv ? ' · déjà privé ce mois' : ''}{Array.isArray(r.o.rk) && r.o.rk[1] > 0 ? ` · ${r.o.rk[1]} cde / ${Math.round(r.o.rk[0] / 100)} € sur 12 mois` : ''}</span>
+                          </span>
+                          <button style={{ ...stp, width: 40, height: 40 }} onClick={() => setOne(r.k, g - 1, r.need)}>−</button>
+                          <span style={{ fontSize: 20, fontWeight: 800, minWidth: 28, textAlign: 'center' }}>{g}</span>
+                          <button style={{ ...stp, width: 40, height: 40 }} onClick={() => setOne(r.k, g + 1, r.need)}>+</button>
+                        </div>);
+                    })}
+                  </div>
+                  <div style={{ fontSize: 14, fontWeight: 700, margin: '10px 0', color: sum === R.n ? '#2e7d32' : 'var(--danger)' }}>{sum === R.n ? `✓ ${sum} réparti(s) · facturé(s) · le reste non facturé` : `⚠️ ${sum} réparti(s) pour ${R.n} arrivé(s) : ajuste`}</div>
+                  <button className="btn-primary btn-block" disabled={sum !== R.n} style={{ fontSize: 17, padding: 14 }}
+                    onClick={() => R.n === 0 ? setRecep(R.line, false) : setRecep(R.line, true, R.n < R.max ? R.al : null)}>{R.n === 0 ? '❌ Aucun arrivé' : `✅ Valider : ${R.n} dans la cagette ND`}</button>
+                </div>
+              </div>);
+          })()}
           {lmPending.length === 0 && lmAttrAll.lines.some(l => kbRecepGet(lmDone, currentSite, l.id)) && (
             <details style={{ fontSize: 13 }}>
               <summary style={{ cursor: 'pointer', color: 'var(--ink-soft)', fontWeight: 600 }}>📦 Réception dernière minute faite · voir / modifier</summary>
               {lmAttrAll.lines.map(l => { const a = kbRecepGet(lmDone, currentSite, l.id); return a ? (
                 <div key={l.id} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0' }}>
-                  <span style={{ flex: 1 }}>{a.arrived ? '✅' : '❌'} {kbProdName(l.produit)} ×{l.total} — {a.by || '?'}</span>
+                  <span style={{ flex: 1 }}>{a.arrived ? '✅' : '❌'} {kbProdName(l.produit)} {a.arrived && a.alloc ? `${a.qtyArr}/${l.total}` : `×${l.total}`} — {a.by || '?'}</span>
                   {!isClosed && <button className="btn-ghost" style={{ fontSize: 12, padding: '2px 8px' }} onClick={() => resetRecep(l, a)}>↩ modifier</button>}
                 </div>) : null; })}
             </details>
@@ -7600,7 +7711,7 @@
             const nbTodo = Object.entries(lmAttr.byClient).reduce((t, [k, arr]) => t + arr.filter(x => !lmDone[kbLmDoneId(x.lmId, k)]).length, 0);
             // V10.37 — tout est rangé : le bandeau disparaît (petit lien discret pour revoir / corriger)
             if (nbTodo === 0) return (
-              <button className="btn-ghost" onClick={() => setLmOpen(true)} style={{ alignSelf: 'flex-start', fontSize: 12, padding: '2px 8px', color: 'var(--ink-mute)' }}>✅ Dernière minute rangée · revoir</button>
+              <button className="btn-ghost" onClick={() => setLmOpen(true)} style={{ alignSelf: 'flex-start', fontSize: 12, padding: '2px 8px', color: 'var(--ink-mute)' }}>✅ Dernière minute donnée · revoir</button>
             );
             return (
               <button onClick={() => setLmOpen(true)} style={{ display:'block', width:'100%', textAlign:'left', cursor:'pointer', border:'4px solid var(--danger)', borderRadius:14, background:'#fff5f5', padding:'12px 14px', boxShadow:'var(--shadow-sm)' }}>
@@ -7608,7 +7719,7 @@
                   <span style={{ fontSize:38, lineHeight:1 }}>🚚</span>
                   <div style={{ flex:1 }}>
                     <div style={{ fontSize:20, fontWeight:700, color:'var(--danger)', lineHeight:1.15 }}>DISPATCH DERNIÈRE MINUTE</div>
-                    <div style={{ fontSize:13, fontWeight:600, color:'var(--ink-soft)' }}>{nbTodo > 0 ? `${nbTodo} à ranger dans les casiers` : '✅ Tout est rangé'} · touche pour ranger</div>
+                    <div style={{ fontSize:13, fontWeight:600, color:'var(--ink-soft)' }}>🥬 tout dans la cagette ND · {nbTodo > 0 ? `${nbTodo} à donner` : '✅ tout donné'} · touche pour voir qui reçoit quoi</div>
                   </div>
                   <span style={{ fontSize:30, color:'var(--danger)' }}>›</span>
                 </div>
@@ -7771,7 +7882,7 @@
                               {lmItems.map((p, k) => (
                                 <div key={'lm'+k} style={{display:'flex',alignItems:'center',gap:8,padding:'2px 0'}}>
                                   <span style={{background:'#fff',color:'var(--danger)',borderRadius:6,padding:'0 8px',fontWeight:700,fontSize:17}}>{Number(p.qty)||1}×</span>
-                                  <span>{kbProdName(p.produit)}{p.certain && !lmItems.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : ''}{p.certain && p.casier === 'ND' ? ' · 🥬 cagette ND' : ''}<KbPoids idx={wIdx} p={p} light /></span>
+                                  <span>{kbProdName(p.produit)}{p.certain && !lmItems.every(x => x.certain) ? ' (déjà facturé, ne pas rajouter)' : ''} · 🥬 cagette ND<KbPoids idx={wIdx} p={p} light /></span>
                                 </div>
                               ))}
                               <KbAckBtn label="✅ C'est fait : donné au client" onClick={() => kbAckSet('lm', kbClientKey(o), lmItems, true, session.name)} />
@@ -8140,10 +8251,10 @@
         <div className="modal-backdrop" onClick={(e) => { if (e.target.className === 'modal-backdrop') onClose(); }}>
           <div className="modal" style={{ maxWidth: 620 }}>
             <div className="modal-header">
-              <h2 style={{ fontSize: 22, color: 'var(--danger)' }}>🚚 Ranger le dispatch dernière minute</h2>
+              <h2 style={{ fontSize: 22, color: 'var(--danger)' }}>🥬 Dernière minute — qui reçoit quoi</h2>
               <button className="modal-close" onClick={onClose}>×</button>
             </div>
-            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>Mets chaque produit dans le casier indiqué, puis touche « Rangé ».</div>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>Tout est dans la cagette ND du lieu. Le n° de casier sert à retrouver le client. Touche « Donné » quand c'est remis.</div>
             <div className="stack" style={{ gap: 14 }}>
               {attr.lines.map(l => {
                 const rows = Object.entries(attr.byClient).flatMap(([k, arr]) => arr.filter(x => x.lmId === l.id).map(x => ({ ...x, k, o: byKey[k] })))
@@ -8180,7 +8291,7 @@
                             <span style={{ display: 'block', fontSize: 17, fontWeight: 700, textDecoration: ok ? 'line-through' : 'none' }}>{r.o ? displayName(r.o) : 'Client'}</span>
                             <span style={{ fontSize: 15, fontWeight: 700, color: 'var(--danger)' }}>{r.qty} × {kbProdName(l.produit)}</span>
                           </span>
-                          <span style={{ fontSize: 16, fontWeight: 700, padding: '10px 12px', borderRadius: 10, background: ok ? '#2e7d32' : 'var(--bg-muted)', color: ok ? '#fff' : 'var(--ink)', whiteSpace: 'nowrap' }}>{ok ? '✓ Rangé' : 'Rangé ?'}</span>
+                          <span style={{ fontSize: 16, fontWeight: 700, padding: '10px 12px', borderRadius: 10, background: ok ? '#2e7d32' : 'var(--bg-muted)', color: ok ? '#fff' : 'var(--ink)', whiteSpace: 'nowrap' }}>{ok ? '✓ Donné' : 'Donné ?'}</span>
                         </button>
                       );
                     })}
@@ -28105,7 +28216,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                           </div>
                           {lRows.length > 0 && (
                             <div style={{marginBottom:6,borderLeft:'3px solid var(--danger)',background:'var(--danger-soft)',borderRadius:6,padding:'4px 6px'}}>
-                              <div style={{fontSize:12,fontWeight:700,color:'var(--danger)'}}>🔴 Dernière minute</div>
+                              <div style={{fontSize:12,fontWeight:700,color:'var(--danger)'}}>🔴 Dernière minute{site !== 'DOM' ? ' → 🧺 cagette ND du lieu (casier du client noté sur le produit)' : ''}</div>
                               {lRows.map(({ p, done }) => <NdLine key={'l'+p.produit} site={site} kind="l" p={p} done={done} red sub={p.certain ? 'prévu en prépa' : 'arrivé ce matin'} />)}
                             </div>
                           )}
@@ -28146,7 +28257,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                         </div>
                         {lm && casiers.length > 0 && (
                           <div style={{borderLeft:'3px solid var(--danger)',background:'var(--danger-soft)',borderRadius:6,padding:'6px 8px',marginBottom: normalCasiers.length ? 8 : 0}}>
-                            <div style={{fontSize:11,fontWeight:600,color:'var(--danger)',marginBottom:3}}>🔴 Dernière minute (🟣 = prévu en prépa)</div>
+                            <div style={{fontSize:11,fontWeight:600,color:'var(--danger)',marginBottom:3}}>🔴 Dernière minute (🟣 = prévu en prépa){site !== 'DOM' ? ' → TOUT dans la 🧺 cagette ND du lieu · casier = quel client (à noter sur le produit)' : ''}</div>
                             <div style={{display:'flex',flexDirection:'column',gap:4}}>
                               {casiers.map(cas => (
                                 <div key={cas} style={{display:'flex',gap:8,fontSize:13,alignItems:'baseline'}}>
@@ -43050,6 +43161,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               }
             } else finalFields = { finalState: 'partiel', finalAt: '', finalBy: session.name, finalWhy: 'chargé avant 10h la veille (ventes pas closes)' };
           }
+          await kbRankAttach(res.orders, dayKey); // V12.19 — rang client (CA / nb commandes 12 mois) pour la dernière minute
           await storage.setDoc(`day_${dayKey}_orders`, 'data', {
             ...finalFields,
             orders: [...res.orders, ...psKeep],
