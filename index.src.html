@@ -828,7 +828,9 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.31';
+    const APP_VERSION = 'V12.32';
+    // V12.32 — (10/12/2026) 💶 FACTURE (suite) : veille 21h-7h (au lieu de 22h-6h) ; présence = fiches des 36 dernières heures
+    //   seulement ; nouvelle version : plus de rechargement des postes que personne ne regarde, contrôle toutes les 5 min.
     // V12.31 — (10/12/2026) 💶 FACTURE FIRESTORE (alerte budget 90 % de 10 € le 10/12) : 64 Go téléchargés + 9,9 M lectures en 10 jours.
     //   • Cache Firestore persistant (IndexedDB, multi-onglets) : rechargements / nouvelles versions / changements d'écran ne retéléchargent plus tout.
     //   • app_config : écoute du SEUL document utile (5 endroits écoutaient toute la collection, journaux ancien site compris).
@@ -2343,7 +2345,10 @@
       try { location.reload(); } catch (_) {}
     }
     // V12.31 — FACTURE : rien ne tourne pour personne. Onglet caché (PC en veille, autre onglet) ou la nuit (22h-6h) → pas de relecture.
-    function kbIdle() { try { if (document.visibilityState === 'hidden') return true; const h = new Date().getHours(); return h >= 22 || h < 6; } catch (_) { return false; } }
+    // V12.32 — veille de 21h à 7h (demande Henry)
+    function kbIdle() { try { if (document.visibilityState === 'hidden') return true; const h = new Date().getHours(); return h >= 21 || h < 7; } catch (_) { return false; } }
+    // V12.32 — présence : seulement les fiches des dernières 36 h (plus tout l'historique de kb_presence à chaque ouverture)
+    function kbPresSub(cb) { return storage.subscribeWhere(KB_PRES, 'at', '>=', Date.now() - 36 * 3600000, cb); }
     function kbAwake(fn) { return function () { if (!kbIdle()) return fn.apply(this, arguments); }; }
     // Session locale acceptée seulement si elle correspond au jeton Firebase (anti-falsification localStorage)
     // V9.81 — Accès KBG sécurisé : claim kbSecure posé par kbgLogin (colonne « Acces KBG sécurisé » du registre).
@@ -33145,7 +33150,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       }, []);
       const today = todayKey();
       React.useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }, []);
-      React.useEffect(() => storage.subscribe(KB_PRES, arr => setPres(arr || [])), []);
+      React.useEffect(() => kbPresSub(arr => setPres(arr || [])), []);
       React.useEffect(() => kbWatchClientMailsErr(setMailErr), []);
       React.useEffect(() => { let stop = false; kbFindPrepDay().then(d => { if (!stop) setPrepDay(d || null); }).catch(() => { if (!stop) setPrepDay(null); }); return () => { stop = true; }; }, []);
       React.useEffect(() => {
@@ -33842,7 +33847,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [showOff, setShowOff] = React.useState(false);
       const [mode, setMode] = React.useState('live'); // V10.83 — 'live' | 'hist'
       React.useEffect(() => { const t = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(t); }, []);
-      React.useEffect(() => storage.subscribe(KB_PRES, arr => setPres(arr || [])), []);
+      React.useEffect(() => kbPresSub(arr => setPres(arr || [])), []);
       React.useEffect(() => { let stop = false; kbFindPrepDay().then(d => { if (!stop) setPrepDay(d || null); }).catch(() => {}); return () => { stop = true; }; }, []);
       React.useEffect(() => {
         if (!prepDay) return;
@@ -48420,7 +48425,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       // V10.01 (+) — « connectés sur la prépa » : app_config/prep_presence n'est plus écrit par les codes prépa (règles Firestore :
       //   app_config réservé au master) → on lit AUSSI kb_presence (battement 60 s de chaque appareil, tous écrans dont Manquants & ND).
       const [kbPres, setKbPres] = React.useState([]);
-      React.useEffect(() => { const u = storage.subscribe(KB_PRES, arr => setKbPres((arr || []).filter(d => d && d.id && d.id[0] !== '~' && d.name && d.at && d.role === 'prep'))); return () => { u && u(); }; }, []);
+      React.useEffect(() => { const u = kbPresSub(arr => setKbPres((arr || []).filter(d => d && d.id && d.id[0] !== '~' && d.name && d.at && d.role === 'prep'))); return () => { u && u(); }; }, []);
       const prepPeople = (() => {
         const m = {};
         for (const [n, v] of Object.entries(prepPres || {})) if (n && v && v.at) m[n] = { name: n, at: v.at, page: v.page || '' };
@@ -48662,12 +48667,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             const text = await res.text();
             const m = text.match(/const APP_VERSION ?= ?['"]([^'"]+)['"]/);
             if (!m || !m[1] || stopped || kbVerCmp(m[1], APP_VERSION) <= 0) return;
-            if (document.visibilityState === 'hidden' && tries(m[1]) < 2) { update(m[1]); return; } // personne ne regarde → on actualise
+            // V12.32 — FACTURE : plus de rechargement d'un poste que personne ne regarde (chaque rechargement relit la base).
+            //   La mise à jour se fait quand quelqu'un revient sur l'écran (compte à rebours 30 s).
+            if (document.visibilityState === 'hidden') return;
             setNewVersion(v => v || m[1]);
           } catch (e) {}
         };
         check();
-        const iv = setInterval(check, 60 * 1000);
+        const iv = setInterval(kbAwake(check), 5 * 60 * 1000); // V12.32 — 1 → 5 min, rien en veille
         const onVis = () => { if (document.visibilityState === 'visible') check(); };
         document.addEventListener('visibilitychange', onVis);
         window.addEventListener('focus', onVis);
@@ -48768,7 +48775,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
       const [list, setList] = React.useState([]);
       React.useEffect(() => {
         let stop = false;
-        const u = storage.subscribe(KB_PRES, (arr) => { if (stop) return; const t = Date.now() - 3 * 60000; setList((arr || []).filter(p => p && p.role === 'master' && p.page === 'master' && (p.at || 0) > t).map(p => p.name)); });
+        const u = kbPresSub((arr) => { if (stop) return; const t = Date.now() - 3 * 60000; setList((arr || []).filter(p => p && p.role === 'master' && p.page === 'master' && (p.at || 0) > t).map(p => p.name)); });
         const t = setInterval(() => setList(l => [...l]), 60000);
         return () => { stop = true; u && u(); clearInterval(t); };
       }, []);
@@ -48925,7 +48932,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
       const [pop, setPop] = React.useState(null);
       const [pres, setPres] = React.useState([]); // V11.65 — chat équipe : personnes en ligne
       const [tTo, setTTo] = React.useState(null); const [tMode, setTMode] = React.useState('chat'); const [tMsg, setTMsg] = React.useState('');
-      React.useEffect(() => storage.subscribe(KB_PRES, arr => setPres(arr || [])), []);
+      React.useEffect(() => kbPresSub(arr => setPres(arr || [])), []);
       const cc = useKbCentraleChat(); // V11.96 — équipe de la Centrale PDP
       const [seenChat, setSeenChat] = React.useState(() => { try { return Number(localStorage.getItem('kb_chat_seen') || 0); } catch (_) { return 0; } });
       const mount = React.useRef(Date.now());
