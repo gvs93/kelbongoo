@@ -826,7 +826,11 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.29';
+    const APP_VERSION = 'V12.30';
+    // V12.30 — (10/12/2026) 📜 Historique › 🍯 CONSIGNES (demande Henry) : calendrier (clic sur un jour = qui a rapporté des bocaux,
+    //   où, combien, et quand l'avoir a été fait / pas encore fait), recherche client, export CSV ; stock de bocaux à renvoyer
+    //   au fournisseur = dernier 📦 comptage + rapportés − 🚚 envois (rangés dans « consignes », kind envoi/stock, site _FRS).
+    //   Avoir : creditedAt / creditedBy enregistrés au clic « Crédité » (avant : date de dernière mise à jour). Récap › Consignes : lien.
     // V12.29 — (10/12/2026) VERROU moins fréquent (demande Henry : pendant la MU, toutes les 3 min c'est pénible) :
     //   écran « C'est toujours toi ? » (un toucher sur son prénom) après 30 min sans toucher ; code personnel après 1 h.
     //   Remplace V12.28 (non publiée). Clôtures / retours PDP / « déposé à PDP » / changer de personne : code inchangé.
@@ -9744,6 +9748,7 @@
         await storage.setDoc('consignes', c.id, {
           ...c, status: newStatus,
           updatedBy: session.name, updatedAt: new Date().toISOString(),
+          ...(newStatus === 'credited' ? { creditedAt: new Date().toISOString(), creditedBy: session.name } : {}), // V12.30
         });
         showToast('Mis à jour');
       };
@@ -14066,7 +14071,7 @@
         .sort((a, b) => (b.escalated ? 1 : 0) - (a.escalated ? 1 : 0));
 
       // --- Consignes non traitées (ni créditées, ni marquées traitées) ---
-      const consigneOpen = consignes.filter(c => c.status !== 'credited' && c.status !== 'done');
+      const consigneOpen = consignes.filter(c => !kbConsIsMove(c) && c.status !== 'credited' && c.status !== 'done');
 
       // --- Oublis casier actifs ---
       const oublisOpen = forgottens
@@ -14131,7 +14136,8 @@
         setNrMsg(null);
       };
       const setConsigneStatus = async (c, newStatus) => {
-        await storage.setDoc('consignes', c.id, { status: newStatus, updatedBy: session.name, updatedAt: new Date().toISOString() });
+        const nowIso = new Date().toISOString(); // V12.30 — date de l'avoir gardée pour l'historique
+        await storage.setDoc('consignes', c.id, { status: newStatus, updatedBy: session.name, updatedAt: nowIso, ...(newStatus === 'credited' ? { creditedAt: nowIso, creditedBy: session.name } : {}) });
         showToast('Mis à jour');
       };
       const setOubliDone = async (f) => {
@@ -14410,6 +14416,9 @@
 
           {/* ----- SECTION : consignes ----- */}
           {section === 'consignes' && (
+            <button className="btn-secondary" style={{ marginBottom: 8 }} onClick={() => { try { localStorage.setItem('kb_hist_tab', 'cons'); localStorage.setItem('kbg_suivi_sub', 'histo'); window.dispatchEvent(new CustomEvent('kb:suivi-cur', { detail: 'histo' })); window.dispatchEvent(new CustomEvent('kb-go-tab', { detail: 'suivi' })); } catch (e) {} }}>📅 Historique des consignes · stock fournisseur</button>
+          )}
+          {section === 'consignes' && (
             fConsigne.length === 0 ? <div className="empty-state"><div className="icon">🍯</div><p>Aucune consigne en attente.</p></div> :
             Object.entries(groupBySite(fConsigne)).sort((a,b)=>a[0].localeCompare(b[0])).map(([s, items]) => (
               <div key={s} className="card">
@@ -14420,7 +14429,7 @@
                       <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8}}>
                         <div className="list-item-main">
                           <div className="list-item-name">{c.clientName || c.consumerName || c.consumer_name || '(client)'} · {c.nbPots||0} pot(s)</div>
-                          <div className="list-item-sub">{c.remark ? `« ${c.remark} »` : (c.day || '')}</div>
+                          <div className="list-item-sub">rapporté le {formatDateShort(kbConsDepotDay(c))}{c.createdBy ? ` · ${c.createdBy}` : ''}{c.remark ? ` · « ${c.remark} »` : ''}</div>
                         </div>
                         {c.status && <span className="badge badge-info">{c.status}</span>}
                       </div>
@@ -30060,7 +30069,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const totalRefund = allAnomalies.reduce((s, a) => s + (a.amountRefund || 0), 0);
       const totalCredit = allAnomalies.reduce((s, a) => s + (a.amountCredit || 0), 0);
 
-      const consignesInRange = allConsignes.filter(c => c.day >= from && c.day <= to);
+      const consignesInRange = allConsignes.filter(c => !kbConsIsMove(c) && c.day >= from && c.day <= to); // V12.30 — hors envois fournisseur
       const totalPots = consignesInRange.reduce((s, c) => s + (c.nbPots || 0), 0);
       const potsCredited = consignesInRange.filter(c => c.status === 'credited').reduce((s, c) => s + (c.nbPots || 0), 0);
 
@@ -33148,7 +33157,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const fuEsc = fuOpen.filter(f => f.escalated || f.alertSentAt);
       const fuOld = fuOpen.filter(f => daysSince(f.distribDate || f.day) >= 8 && f.pdpDecision !== 'sav' && !f.forceReturnPdp);
       const fuTodo = fuOpen.filter(f => f.pdpDecision !== 'sav');
-      const consOpen = (adm.consignes || []).filter(c => c.status !== 'credited' && c.status !== 'done');
+      const consOpen = (adm.consignes || []).filter(c => !kbConsIsMove(c) && c.status !== 'credited' && c.status !== 'done');
       const oubOpen = (adm.oublis || []).filter(f => f.status !== 'done' && f.status !== 'returned' && f.status !== 'picked_up');
       const pdpLate = computeOverduePdpReturns(adm.pdp || []);
       const pdpOpen = (adm.pdp || []).filter(r => r.status !== 'treated');
@@ -47667,8 +47676,297 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       );
     }
 
+    // V12.30 — 📜 Historique › 🍯 CONSIGNES (demande Henry) : calendrier des bocaux rapportés par les clients,
+    //   des avoirs faits, et suivi du stock de bocaux à renvoyer au fournisseur.
+    //   Pas de nouvelle collection : les envois fournisseur et les comptages sont rangés dans « consignes »
+    //   avec kind:'envoi' | 'stock', site:'_FRS', status:'done' (invisibles pour la distrib, le Récap et « À traiter »).
+    const KB_CONS_FRS_SITE = '_FRS';
+    function kbConsIsMove(c) { return !!(c && (c.kind === 'envoi' || c.kind === 'stock')); }
+    function kbConsLocalDay(iso) {
+      if (!iso) return '';
+      const d = new Date(iso); if (isNaN(d)) return '';
+      return `${d.getFullYear()}-${kbPad2(d.getMonth() + 1)}-${kbPad2(d.getDate())}`;
+    }
+    // jour où le client a rapporté : date réelle de saisie, sinon jour de distribution
+    function kbConsDepotDay(c) { return kbConsLocalDay(c.createdAt) || c.day || ''; }
+    // avoir fait : creditedAt (V12.30) ; avant V12.30 = dernière mise à jour du statut
+    function kbConsCreditIso(c) { return c.status === 'credited' ? (c.creditedAt || c.updatedAt || '') : ''; }
+    function kbConsCreditBy(c) { return c.creditedBy || c.updatedBy || ''; }
+    // stock de bocaux chez nous = dernier comptage + rapportés depuis − envoyés depuis
+    function kbConsBalance(all) {
+      const deps = all.filter(c => !kbConsIsMove(c));
+      const env = all.filter(c => c.kind === 'envoi');
+      const counts = all.filter(c => c.kind === 'stock').sort((a, b) => String(b.at || b.createdAt || '').localeCompare(String(a.at || a.createdAt || '')));
+      const last = counts[0] || null;
+      const since = last ? String(last.at || last.createdAt || '') : '';
+      const after = (c, f) => !since || String(c[f] || '') > since;
+      const depAfter = deps.filter(c => after(c, 'createdAt'));
+      const envAfter = env.filter(c => after(c, 'at') || (!c.at && after(c, 'createdAt')));
+      const sum = (a) => a.reduce((s, c) => s + (Number(c.nbPots) || 0), 0);
+      const bySite = {};
+      depAfter.forEach(c => { bySite[c.site || '?'] = (bySite[c.site || '?'] || 0) + (Number(c.nbPots) || 0); });
+      return { last, base: last ? (Number(last.nbPots) || 0) : 0, in: sum(depAfter), out: sum(envAfter), stock: (last ? (Number(last.nbPots) || 0) : 0) + sum(depAfter) - sum(envAfter), bySite,
+        lastEnvoi: env.sort((a, b) => String(b.at || b.createdAt || '').localeCompare(String(a.at || a.createdAt || '')))[0] || null };
+    }
+
+    function HistoryConsignesView({ session }) {
+      const showToast = React.useContext(ToastContext);
+      const [all, setAll] = React.useState(null);
+      const [site, setSite] = React.useState('');
+      const [calMonth, setCalMonth] = React.useState(() => todayKey().slice(0, 7));
+      const [calDay, setCalDay] = React.useState(() => todayKey());
+      const [q, setQ] = React.useState('');
+      const [form, setForm] = React.useState(null); // { kind:'envoi'|'stock', day, nb, frs, note }
+      const [busy, setBusy] = React.useState(false);
+      React.useEffect(() => { const u = storage.subscribe('consignes', a => setAll(a || [])); return () => { u && u(); }; }, []);
+      if (!all) return <div className="card"><p style={{ margin: 0 }}>Chargement des consignes…</p></div>;
+
+      const deps = all.filter(c => !kbConsIsMove(c));
+      const moves = all.filter(kbConsIsMove);
+      const sites = [...new Set(deps.map(c => c.site).filter(Boolean))].sort();
+      const depsF = site ? deps.filter(c => c.site === site) : deps;
+      const bal = kbConsBalance(all);
+      const today = todayKey();
+      const pots = (c) => Number(c.nbPots) || 0;
+      const nm = (c) => c.clientName || c.consumerName || c.consumer_name || '(client)';
+      const hm = (iso) => (kbLocalHm(iso) || '').replace(':', 'h');
+      const dLong = (d) => { try { return new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }); } catch (e) { return d; } };
+      const daysBetween = (a, b) => { const x = new Date(a + 'T12:00:00'), y = new Date(b + 'T12:00:00'); return Math.round((y - x) / 86400000); };
+
+      // événements par jour
+      const ev = {};
+      const push = (d, e) => { if (!d) return; (ev[d] = ev[d] || []).push(e); };
+      depsF.forEach(c => {
+        push(kbConsDepotDay(c), { t: 'depot', c, at: c.createdAt });
+        const ci = kbConsCreditIso(c); if (ci) push(kbConsLocalDay(ci), { t: 'credit', c, at: ci });
+      });
+      if (!site) moves.forEach(m => push(m.day || kbConsLocalDay(m.at || m.createdAt), { t: m.kind, c: m, at: m.at || m.createdAt }));
+      const cnt = (d) => { const a = ev[d] || []; const s = (t) => a.filter(e => e.t === t).reduce((x, e) => x + pots(e.c), 0);
+        return { dep: s('depot'), cred: s('credit'), env: s('envoi'), stock: a.some(e => e.t === 'stock'), n: a.length }; };
+
+      // calendrier
+      const [Y, M] = calMonth.split('-').map(Number);
+      const nDays = new Date(Y, M, 0).getDate();
+      const lead = (new Date(Y, M - 1, 1).getDay() + 6) % 7;
+      const cells = []; for (let i = 0; i < lead; i++) cells.push(null);
+      for (let d = 1; d <= nDays; d++) cells.push(`${calMonth}-${kbPad2(d)}`);
+      const shift = (k) => { const d = new Date(Y, M - 1 + k, 1); setCalMonth(`${d.getFullYear()}-${kbPad2(d.getMonth() + 1)}`); };
+      const mt = cells.filter(Boolean).reduce((t, d) => { const c = cnt(d); t.dep += c.dep; t.cred += c.cred; t.env += c.env; return t; }, { dep: 0, cred: 0, env: 0 });
+      const maxDep = Math.max(1, ...cells.filter(Boolean).map(d => cnt(d).dep));
+      const pending = depsF.filter(c => c.status !== 'credited' && c.status !== 'done');
+      const credited = depsF.filter(c => kbConsCreditIso(c));
+      const delays = credited.map(c => daysBetween(kbConsDepotDay(c), kbConsLocalDay(kbConsCreditIso(c)))).filter(n => n >= 0);
+      const avgDelay = delays.length ? (delays.reduce((a, b) => a + b, 0) / delays.length) : null;
+
+      const lastFrs = (moves.filter(m => m.kind === 'envoi' && m.frs).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || {}).frs || '';
+      const openForm = (kind) => setForm({ kind, day: today, nb: kind === 'envoi' ? String(Math.max(0, bal.stock) || '') : '', frs: lastFrs, note: '' });
+      const saveForm = async () => {
+        const n = parseInt(form.nb, 10);
+        if (form.kind === 'envoi' && (!n || n < 1)) { showToast('Nombre de bocaux invalide'); return; }
+        if (form.kind === 'stock' && (isNaN(n) || n < 0)) { showToast('Nombre compté invalide'); return; }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(form.day || '')) { showToast('Date invalide'); return; }
+        setBusy(true);
+        try {
+          const now = new Date();
+          // heure réelle si c'est aujourd'hui ; sinon midi du jour choisi (sert au calcul du stock)
+          const at = form.day === today ? now.toISOString() : new Date(form.day + 'T12:00:00').toISOString();
+          const id = `cons${form.kind}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          await storage.setDoc('consignes', id, {
+            kind: form.kind, site: KB_CONS_FRS_SITE, status: 'done', nbPots: n, day: form.day, at,
+            frs: (form.frs || '').trim(), remark: (form.note || '').trim(), clientName: form.kind === 'envoi' ? 'Envoi fournisseur' : 'Comptage stock',
+            createdBy: session.name, createdAt: now.toISOString(), updatedAt: now.toISOString(),
+          }, { replace: true });
+          showToast(form.kind === 'envoi' ? `✓ Envoi de ${n} bocaux enregistré` : `✓ Comptage enregistré : ${n} bocaux`);
+          setForm(null);
+        } catch (e) { showToast('Erreur : ' + (e.message || e)); } finally { setBusy(false); }
+      };
+      const delMove = async (m) => {
+        if (!confirm(`Supprimer ${m.kind === 'envoi' ? "l'envoi" : 'le comptage'} du ${formatDateShort(m.day)} (${pots(m)} bocaux) ?`)) return;
+        try { await storage.deleteDoc('consignes', m.id); showToast('Supprimé'); } catch (e) { showToast('Erreur : ' + (e.message || e)); }
+      };
+      const exportCsv = () => {
+        const rows = [['Type', 'Date', 'Heure', 'Lieu', 'Client', 'Bocaux', 'Saisi par', 'Statut', 'Avoir fait le', 'Avoir par', 'Fournisseur', 'Remarque']];
+        deps.slice().sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))).forEach(c => {
+          const ci = kbConsCreditIso(c);
+          rows.push(['Rapporté', kbConsDepotDay(c), hm(c.createdAt), c.site || '', nm(c), pots(c), c.createdBy || '', ci ? 'crédité' : 'à créditer', ci ? kbConsLocalDay(ci) : '', ci ? kbConsCreditBy(c) : '', '', c.remark || '']);
+        });
+        moves.slice().sort((a, b) => String(a.at || '').localeCompare(String(b.at || ''))).forEach(m => {
+          rows.push([m.kind === 'envoi' ? 'Envoyé fournisseur' : 'Comptage stock', m.day || '', hm(m.at), '', '', m.kind === 'envoi' ? -pots(m) : pots(m), m.createdBy || '', '', '', '', m.frs || '', m.remark || '']);
+        });
+        const csv = rows.map(r => r.map(v => { const s = String(v == null ? '' : v); return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(';')).join('\n');
+        const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+        const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `consignes_${today}.csv`; document.body.appendChild(a); a.click();
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+      };
+
+      // recherche client
+      const qn = normalizeText(q.trim());
+      const found = qn.length >= 2 ? deps.filter(c => normalizeText(nm(c)).includes(qn)).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))) : null;
+
+      const depLine = (c, key, showDay) => {
+        const ci = kbConsCreditIso(c); const dd = kbConsDepotDay(c);
+        return (
+          <div key={key} style={{ display: 'grid', gridTemplateColumns: '52px 1fr auto', gap: 8, alignItems: 'start', padding: '7px 0', borderBottom: '1px solid var(--line)', fontSize: 13 }}>
+            <div style={{ fontWeight: 700 }}>{showDay ? formatDateShort(dd) : (hm(c.createdAt) || '—')}</div>
+            <div style={{ minWidth: 0 }}>
+              <div><span style={{ color: '#1565c0', fontWeight: 700 }}>🫙 Rapporté</span> · <b>{nm(c)}</b> · {siteLabel(c.site)} <span style={{ fontSize: 11, color: 'var(--ink-mute)' }}>{c.site}</span></div>
+              <div style={{ fontSize: 11, color: 'var(--ink-mute)', marginTop: 2 }}>👤 saisi par {c.createdBy || '?'}{c.remark ? ` · « ${c.remark} »` : ''}</div>
+              <div style={{ fontSize: 12, marginTop: 2, fontWeight: 600, color: ci ? '#2e7d32' : '#ef6c00' }}>
+                {ci ? `💶 Avoir fait le ${formatDateShort(kbConsLocalDay(ci))} à ${hm(ci)}${kbConsCreditBy(c) ? ' par ' + kbConsCreditBy(c) : ''} (${daysBetween(dd, kbConsLocalDay(ci))} j après)`
+                  : c.status === 'done' ? '✔️ Traité (sans avoir)' : `⏳ Avoir pas encore fait — depuis ${Math.max(0, daysBetween(dd, today))} j`}
+              </div>
+            </div>
+            <div style={{ textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800, fontSize: 15 }}>{pots(c)} 🫙</div>
+          </div>
+        );
+      };
+      const items = (ev[calDay] || []).slice().sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')));
+
+      return (<>
+        {/* Stock à renvoyer au fournisseur */}
+        <div className="card" style={{ padding: 14, borderLeft: '6px solid #6d4c41' }}>
+          <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>🫙 Bocaux chez nous · à renvoyer au fournisseur</div>
+              <div style={{ fontSize: 34, fontWeight: 800, lineHeight: 1.1, color: bal.stock < 0 ? 'var(--danger)' : '#4e342e' }}>{bal.stock}</div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <button className="btn-primary" onClick={() => openForm('envoi')}>🚚 Envoi au fournisseur</button>
+              <button className="btn-secondary" onClick={() => openForm('stock')}>📦 Comptage réel</button>
+            </div>
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--ink-mute)', marginTop: 6 }}>
+            {bal.last ? <>Comptage du {formatDateShort(bal.last.day)} : <b>{bal.base}</b></> : <>Depuis le début</>} + <b>{bal.in}</b> rapportés − <b>{bal.out}</b> envoyés
+            {bal.lastEnvoi ? <> · dernier envoi : {formatDateShort(bal.lastEnvoi.day)} ({pots(bal.lastEnvoi)}{bal.lastEnvoi.frs ? ' · ' + bal.lastEnvoi.frs : ''})</> : <> · aucun envoi enregistré</>}
+          </div>
+          {Object.keys(bal.bySite).length > 0 && <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+            {Object.entries(bal.bySite).sort((a, b) => b[1] - a[1]).map(([s, n]) => <span key={s} className="badge" style={{ borderLeft: '4px solid ' + kbSiteColor(s), fontSize: 12 }}>{s} · {n}</span>)}
+            <span style={{ fontSize: 11, color: 'var(--ink-mute)', alignSelf: 'center' }}>rapportés par lieu {bal.last ? 'depuis le comptage' : ''}</span>
+          </div>}
+          {bal.stock < 0 && <div className="alert-red" style={{ marginTop: 8, fontSize: 12 }}>Plus d'envoyés que de rapportés : fais un 📦 comptage réel pour repartir d'un chiffre juste.</div>}
+        </div>
+
+        {/* Filtres */}
+        <div className="card" style={{ padding: 10, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <select value={site} onChange={e => setSite(e.target.value)} style={{ fontSize: 14, padding: 6, borderRadius: 8 }}>
+            <option value="">Tous les lieux</option>
+            {sites.map(s => <option key={s} value={s}>{s} — {siteLabel(s)}</option>)}
+          </select>
+          <div className="search-box" style={{ flex: 1, minWidth: 180, margin: 0 }}>
+            <input type="text" value={q} onChange={e => setQ(e.target.value)} placeholder="🔎 Chercher un client…" />
+          </div>
+          <button className="btn-ghost" onClick={exportCsv} title="Tout l'historique en CSV (Excel)">⬇️ CSV</button>
+        </div>
+        <div className="stat-grid">
+          <div className="stat"><div className="stat-value" style={{ color: 'var(--warn)' }}>{pending.reduce((s, c) => s + pots(c), 0)}</div><div className="stat-label">🫙 à créditer ({pending.length} client{pending.length > 1 ? 's' : ''})</div></div>
+          <div className="stat"><div className="stat-value">{avgDelay == null ? '—' : avgDelay.toFixed(1).replace('.', ',') + ' j'}</div><div className="stat-label">délai moyen apport → avoir</div></div>
+          <div className="stat"><div className="stat-value">{deps.length ? deps.reduce((s, c) => s + pots(c), 0) : 0}</div><div className="stat-label">🫙 rapportés au total</div></div>
+        </div>
+
+        {found ? (
+          <div className="card" style={{ padding: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 17 }}>🔎 « {q.trim()} » · {found.length} apport{found.length > 1 ? 's' : ''} · {found.reduce((s, c) => s + pots(c), 0)} bocaux</h2>
+            {found.length === 0 && <p style={{ fontSize: 13, color: 'var(--ink-mute)' }}>Aucun apport pour ce nom.</p>}
+            {found.slice(0, 200).map(c => depLine(c, c.id, true))}
+          </div>
+        ) : (<>
+          <div className="card" style={{ padding: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
+              <button className="btn-secondary" onClick={() => shift(-1)} style={{ padding: '4px 12px' }}>‹</button>
+              <div style={{ textAlign: 'center' }}>
+                <div style={{ fontSize: 17, fontWeight: 700, textTransform: 'capitalize' }}>{new Date(Y, M - 1, 1).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' })}</div>
+                <div style={{ fontSize: 12, color: 'var(--ink-mute)' }}>🫙 {mt.dep} rapportés · 💶 {mt.cred} crédités{!site ? ` · 🚚 ${mt.env} envoyés` : ''}</div>
+              </div>
+              <button className="btn-secondary" onClick={() => shift(1)} style={{ padding: '4px 12px' }}>›</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7,1fr)', gap: 4 }}>
+              {['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'].map(j => <div key={j} style={{ fontSize: 11, fontWeight: 700, color: 'var(--ink-mute)', textAlign: 'center' }}>{j}</div>)}
+              {cells.map((d, i) => {
+                if (!d) return <div key={'e' + i} />;
+                const c = cnt(d); const sel = d === calDay; const a = c.dep ? 0.1 + 0.45 * (c.dep / maxDep) : 0;
+                return (
+                  <button key={d} onClick={() => setCalDay(d)} style={{ minHeight: 62, borderRadius: 8, cursor: 'pointer', padding: '4px 2px', textAlign: 'center',
+                    border: sel ? '2px solid #6d4c41' : d === today ? '2px solid var(--ink-mute)' : '1px solid var(--line)',
+                    background: c.dep ? `rgba(21,101,192,${a})` : c.n ? 'rgba(46,125,50,.08)' : 'transparent' }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{Number(d.slice(8))}</div>
+                    {c.dep > 0 && <div style={{ fontSize: 10, fontWeight: 700 }}>🫙 {c.dep}</div>}
+                    {c.cred > 0 && <div style={{ fontSize: 10, color: '#2e7d32' }}>💶 {c.cred}</div>}
+                    {c.env > 0 && <div style={{ fontSize: 10, color: '#6d4c41', fontWeight: 700 }}>🚚 {c.env}</div>}
+                    {c.stock && <div style={{ fontSize: 10 }}>📦</div>}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--ink-mute)', marginTop: 6 }}>🫙 bocaux rapportés par les clients · 💶 bocaux crédités (avoir fait ce jour-là) · 🚚 envoyés au fournisseur · 📦 comptage</div>
+          </div>
+          <div className="card" style={{ padding: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 17, textTransform: 'capitalize' }}>Consignes du {dLong(calDay)}</h2>
+            <div style={{ fontSize: 12, color: 'var(--ink-mute)', margin: '2px 0 8px' }}>{items.length} ligne{items.length > 1 ? 's' : ''}{site ? ` · ${site}` : ''} · trié par heure</div>
+            {items.length === 0 && <p style={{ fontSize: 13, color: 'var(--ink-mute)', margin: 0 }}>Rien ce jour.</p>}
+            {items.map((e, i) => {
+              if (e.t === 'depot') return depLine(e.c, 'd' + i, false);
+              if (e.t === 'credit') { const c = e.c; const dd = kbConsDepotDay(c); return (
+                <div key={'c' + i} style={{ display: 'grid', gridTemplateColumns: '52px 1fr auto', gap: 8, alignItems: 'start', padding: '7px 0', borderBottom: '1px solid var(--line)', fontSize: 13 }}>
+                  <div style={{ fontWeight: 700 }}>{hm(e.at) || '—'}</div>
+                  <div style={{ minWidth: 0 }}>
+                    <div><span style={{ color: '#2e7d32', fontWeight: 700 }}>💶 Avoir fait</span> · <b>{nm(c)}</b> · {c.site}</div>
+                    <div style={{ fontSize: 11, color: 'var(--ink-mute)', marginTop: 2 }}>👤 {kbConsCreditBy(c) || '?'} · rapporté le {formatDateShort(dd)} ({daysBetween(dd, calDay)} j avant){c.creditedAt ? '' : ' · heure = dernière mise à jour'}</div>
+                  </div>
+                  <div style={{ textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 800, fontSize: 15, color: '#2e7d32' }}>{pots(c)} 🫙</div>
+                </div>); }
+              const m = e.c; return (
+                <div key={'m' + i} style={{ display: 'grid', gridTemplateColumns: '52px 1fr auto', gap: 8, alignItems: 'start', padding: '7px 0', borderBottom: '1px solid var(--line)', fontSize: 13, background: 'rgba(109,76,65,.06)' }}>
+                  <div style={{ fontWeight: 700 }}>{m.day === kbConsLocalDay(m.createdAt) ? (hm(m.at) || '—') : '—'}</div>
+                  <div style={{ minWidth: 0 }}>
+                    <div><span style={{ color: '#6d4c41', fontWeight: 700 }}>{m.kind === 'envoi' ? '🚚 Envoyé au fournisseur' : '📦 Comptage réel du stock'}</span>{m.frs ? <> · <b>{m.frs}</b></> : null}</div>
+                    <div style={{ fontSize: 11, color: 'var(--ink-mute)', marginTop: 2 }}>👤 {m.createdBy || '?'}{m.remark ? ` · « ${m.remark} »` : ''}</div>
+                  </div>
+                  <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    <div style={{ fontWeight: 800, fontSize: 15, color: '#6d4c41' }}>{m.kind === 'envoi' ? '−' : '='}{pots(m)} 🫙</div>
+                    <button className="btn-ghost" style={{ fontSize: 12, padding: '2px 6px' }} onClick={() => delMove(m)}>🗑️</button>
+                  </div>
+                </div>);
+            })}
+          </div>
+          {!site && moves.length > 0 && (
+            <div className="card" style={{ padding: 12 }}>
+              <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>🚚 Envois fournisseur & comptages</h3>
+              {moves.slice().sort((a, b) => String(b.at || b.createdAt || '').localeCompare(String(a.at || a.createdAt || ''))).slice(0, 30).map(m => (
+                <div key={m.id} onClick={() => { setCalDay(m.day); setCalMonth(String(m.day).slice(0, 7)); }} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13, padding: '6px 0', borderBottom: '1px solid var(--line)', cursor: 'pointer' }}>
+                  <span>{formatDateShort(m.day)} · {m.kind === 'envoi' ? '🚚 envoi' : '📦 comptage'}{m.frs ? ' · ' + m.frs : ''}<span style={{ color: 'var(--ink-mute)', fontSize: 11 }}> · {m.createdBy || ''}</span></span>
+                  <b>{m.kind === 'envoi' ? '−' : '='}{pots(m)}</b>
+                </div>))}
+            </div>
+          )}
+        </>)}
+
+        {form && (
+          <div className="modal-backdrop" onClick={(e) => { if (e.target.className === 'modal-backdrop') setForm(null); }}>
+            <div className="modal">
+              <div className="modal-header">
+                <h2>{form.kind === 'envoi' ? '🚚 Envoi de bocaux au fournisseur' : '📦 Comptage réel des bocaux'}</h2>
+                <button className="modal-close" onClick={() => setForm(null)}>×</button>
+              </div>
+              <p style={{ fontSize: 13, color: 'var(--ink-soft)', marginTop: 0 }}>
+                {form.kind === 'envoi' ? <>Stock actuel : <b>{bal.stock}</b> bocaux. L'envoi les retire du stock.</> : <>Le chiffre compté remplace le stock calculé ({bal.stock}) : le calcul repart de là.</>}
+              </p>
+              <div className="field"><label>Date</label><input type="date" value={form.day} onChange={e => setForm(f => ({ ...f, day: e.target.value }))} /></div>
+              <div className="field"><label>{form.kind === 'envoi' ? 'Nombre de bocaux envoyés' : 'Nombre de bocaux comptés'}</label>
+                <input type="number" min="0" inputMode="numeric" value={form.nb} onChange={e => setForm(f => ({ ...f, nb: e.target.value }))} style={{ fontSize: 22, fontWeight: 700 }} /></div>
+              {form.kind === 'envoi' && <div className="field"><label>Fournisseur</label><input type="text" value={form.frs} onChange={e => setForm(f => ({ ...f, frs: e.target.value }))} placeholder="Nom du fournisseur" /></div>}
+              <div className="field"><label>Remarque (optionnel)</label><textarea rows={2} value={form.note} onChange={e => setForm(f => ({ ...f, note: e.target.value }))} placeholder={form.kind === 'envoi' ? 'N° de bon, transporteur…' : 'Où / qui a compté…'} /></div>
+              <div className="row">
+                <button className="btn-secondary" onClick={() => setForm(null)}>Annuler</button>
+                <button className="btn-primary" disabled={busy} onClick={saveForm}>{busy ? 'Enregistrement…' : 'Enregistrer'}</button>
+              </div>
+            </div>
+          </div>
+        )}
+      </>);
+    }
+
     function HistoryPage({ session }) {
-      const [histTab, setHistTab] = React.useState('prep'); // V10.02 : 'prep' | 'nd' | 'cmd' | 'dlc' | 'pdp' | 'temp'
+      const [histTab, setHistTab] = React.useState(() => { try { const v = localStorage.getItem('kb_hist_tab'); if (v) { localStorage.removeItem('kb_hist_tab'); return v; } } catch (_) {} return 'prep'; }); // V10.02 ; V12.30 : ouverture directe (Récap › Consignes) : 'prep' | 'nd' | 'cmd' | 'dlc' | 'pdp' | 'temp'
       return (
         <div className="stack">
           <h1>📜 Historique</h1>
@@ -47682,6 +47980,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <div className={`chip ${histTab==='cmd'?'selected':''}`} onClick={()=>setHistTab('cmd')}>🧾 Commandes</div>
             <div className={`chip ${histTab==='dlc'?'selected':''}`} onClick={()=>setHistTab('dlc')}>🟠 DLC</div>
             <div className={`chip ${histTab==='pdp'?'selected':''}`} onClick={()=>setHistTab('pdp')}>↩️ Retours PDP</div>
+            <div className={`chip ${histTab==='cons'?'selected':''}`} onClick={()=>setHistTab('cons')}>🍯 Consignes</div>
             <div className={`chip ${histTab==='temp'?'selected':''}`} onClick={()=>setHistTab('temp')}>🌡️ Température</div>
             <div className={`chip ${histTab==='inv'?'selected':''}`} onClick={()=>setHistTab('inv')}>📋 Inventaires</div>
           </div>
@@ -47691,6 +47990,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           {histTab === 'cmd' && <OrderHistoryView />}
           {histTab === 'dlc' && <HistoryDlcView />}
           {histTab === 'pdp' && <HistoryPdpView />}
+          {histTab === 'cons' && <HistoryConsignesView session={session} />}
           {histTab === 'temp' && <HistoryTempView />}
           {histTab === 'stockctl' && <KbStockControlView />}
           {histTab === 'inv' && (
