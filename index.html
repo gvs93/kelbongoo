@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.30) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.31) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -35,7 +35,8 @@
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
     import {
       getFirestore, collection, doc, setDoc, getDoc, getDocs,
-      onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction
+      onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate
     } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
     import {
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
@@ -45,6 +46,7 @@
     window.__firebase = {
       initializeApp, getFirestore, collection, doc, setDoc, getDoc, getDocs,
       onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate,
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
       GoogleAuthProvider, signInWithPopup, signOut,
       getFunctions, httpsCallable
@@ -744,7 +746,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.30';
+const APP_VERSION = 'V12.31';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -1874,6 +1876,33 @@ async function kbSignOut() {
     if (fb && fb.auth) await window.__firebase.signOut(fb.auth);
   } catch (_) {}
 }
+async function kbClearFsCache() {
+  try {
+    if (fb && fb.db && window.__firebase.terminate) {
+      await window.__firebase.terminate(fb.db);
+      await window.__firebase.clearIndexedDbPersistence(fb.db);
+    }
+  } catch (e) {
+    console.warn('cache Firestore non effacé', e);
+  }
+  try {
+    location.reload();
+  } catch (_) {}
+}
+function kbIdle() {
+  try {
+    if (document.visibilityState === 'hidden') return true;
+    const h = new Date().getHours();
+    return h >= 22 || h < 6;
+  } catch (_) {
+    return false;
+  }
+}
+function kbAwake(fn) {
+  return function () {
+    if (!kbIdle()) return fn.apply(this, arguments);
+  };
+}
 function kbProdName(n) {
   return String(n || '').replace(/\s*[\(\[]\s*(?:à|a)\s+supprimer\s*[\)\]]\s*/gi, ' ').replace(/\s{2,}/g, ' ').trim();
 }
@@ -2161,7 +2190,18 @@ async function initFirebase() {
     } = window.__firebase;
     if (!fb) {
       const app = initializeApp(FIREBASE_CONFIG);
-      const db = getFirestore(app);
+      let db = null;
+      try {
+        const F = window.__firebase;
+        if (F.initializeFirestore && F.persistentLocalCache) db = F.initializeFirestore(app, {
+          localCache: F.persistentLocalCache({
+            tabManager: F.persistentMultipleTabManager()
+          })
+        });
+      } catch (e) {
+        console.warn('Cache Firestore indisponible, mode mémoire', e);
+      }
+      if (!db) db = getFirestore(app);
       const auth = getAuth(app);
       fb = {
         db,
@@ -3150,17 +3190,56 @@ function kbCasDayRows(prep, od, log) {
   });
   return rows;
 }
+const KB_CASL = 'kb_casl1_';
+function kbCaslGet(d) {
+  try {
+    const v = JSON.parse(localStorage.getItem(KB_CASL + d) || 'null');
+    return v && Array.isArray(v.p) && Array.isArray(v.u) ? v : null;
+  } catch (_) {
+    return null;
+  }
+}
+function kbCaslPut(d, v) {
+  try {
+    localStorage.setItem(KB_CASL + d, JSON.stringify(v));
+  } catch (_) {}
+}
+function kbCaslPurge(dayKey) {
+  try {
+    const lim = addDays(dayKey, -40);
+    Object.keys(localStorage).forEach(k => {
+      if (k.startsWith(KB_CASL) && k.slice(KB_CASL.length) < lim) localStorage.removeItem(k);
+    });
+  } catch (_) {}
+}
 async function kbCasCapLearnPrep(dayKey) {
   const pairs = [],
     pairsU = [];
+  kbCaslPurge(dayKey);
   for (let i = 1; i <= 28; i++) {
     const d = addDays(dayKey, -i);
+    const cached = i >= 2 ? kbCaslGet(d) : null;
+    if (cached) {
+      cached.p.forEach(x => pairs.push(x));
+      cached.u.forEach(x => pairsU.push(x));
+      continue;
+    }
+    const p0 = pairs.length,
+      u0 = pairsU.length;
     let prep = null,
       od = null;
     try {
       prep = await storage.getAll(`day_${d}_prep`);
-    } catch (_) {}
-    if (!(prep || []).some(x => x.id === 'meta' && x.closed)) continue;
+    } catch (_) {
+      continue;
+    }
+    if (!(prep || []).some(x => x.id === 'meta' && x.closed)) {
+      if (i >= 3) kbCaslPut(d, {
+        p: [],
+        u: []
+      });
+      continue;
+    }
     try {
       od = await storage.getDoc(`day_${d}_orders`, 'data');
     } catch (_) {}
@@ -3196,6 +3275,10 @@ async function kbCasCapLearnPrep(dayKey) {
         kbCasDayRows(prep, od, []).forEach(r => pairsU.push([r.v, r.used]));
       } catch (_) {}
     }
+    if (i >= 2 && od) kbCaslPut(d, {
+      p: pairs.slice(p0),
+      u: pairsU.slice(u0)
+    });
   }
   if (pairs.length < 20) return null;
   const f = kbCapFit(pairs),
@@ -5010,7 +5093,7 @@ function useKbTour() {
     }).catch(() => {});
     f();
     window.addEventListener('kb:tour', f);
-    const iv = setInterval(f, 120000);
+    const iv = setInterval(kbAwake(f), 10 * 60000);
     return () => {
       stop = true;
       window.removeEventListener('kb:tour', f);
@@ -15679,12 +15762,6 @@ const KB_CARNET = [{
   t: 'Infos du jour',
   d: 'Messages et consignes de la journée'
 }, {
-  k: 'temp',
-  ic: '🌡️',
-  t: 'Température',
-  d: 'Relevés du frigo / de la chambre froide',
-  boutique: true
-}, {
   k: 'bureau',
   ic: '✉️',
   t: 'Message au bureau',
@@ -15776,9 +15853,6 @@ function KbCarnetPage({
     currentSite: currentSite,
     session: session
   }), sec === 'infos' && React.createElement(InfosPage, {
-    session: session,
-    currentSite: currentSite
-  }), sec === 'temp' && React.createElement(TemperaturePage, {
     session: session,
     currentSite: currentSite
   }), sec === 'bureau' && React.createElement(DistribMessageCard, {
@@ -27311,7 +27385,7 @@ function KbAncienRunAlert({
   }, []);
   React.useEffect(() => {
     load();
-    const iv = setInterval(load, 2 * 60000);
+    const iv = setInterval(kbAwake(load), 15 * 60000);
     return () => clearInterval(iv);
   }, [load]);
   if (!bad.length) return null;
@@ -27637,7 +27711,7 @@ function AncienSyncPosteCard() {
       if (!stop) setRemote(d || null);
     }).catch(() => {});
     ld();
-    const t = setInterval(ld, 30000);
+    const t = setInterval(kbAwake(ld), 2 * 60000);
     return () => {
       stop = true;
       clearInterval(t);
@@ -27828,7 +27902,7 @@ function AncienSyncJournalCard({
       if (!stop) setRemote(d || null);
     }).catch(() => {});
     ld();
-    const t = setInterval(ld, 30000);
+    const t = setInterval(kbAwake(ld), 2 * 60000);
     return () => {
       stop = true;
       clearInterval(t);
@@ -27868,7 +27942,7 @@ function AncienSyncJournalCard({
       if (!stop) setMan(d || {});
     }).catch(() => {});
     ld();
-    const t = setInterval(ld, 20000);
+    const t = setInterval(kbAwake(ld), 2 * 60000);
     return () => {
       stop = true;
       clearInterval(t);
@@ -28193,7 +28267,7 @@ function AncienRobotCard({
   const running = st && st.state === 'en cours';
   React.useEffect(() => {
     load();
-    const t = setInterval(load, running ? 8000 : 30000);
+    const t = setInterval(kbAwake(load), running ? 30000 : 5 * 60000);
     return () => clearInterval(t);
   }, [load, running]);
   const [jf, setJf] = React.useState('');
@@ -39019,10 +39093,7 @@ function MuOrdersLoadPage({
   const ready = flRows !== null && Object.keys(flIdx).length > 0;
   const [alias, setAlias] = React.useState({});
   React.useEffect(() => {
-    const u = storage.subscribe('app_config', arr => {
-      const d = (arr || []).find(x => x.id === 'mu_alias');
-      setAlias(d && d.map || {});
-    });
+    const u = kbDocSub('app_config', 'mu_alias', d => setAlias(d && d.map || {}));
     return u;
   }, []);
   const [lastInput, setLastInput] = React.useState(null);
@@ -45192,8 +45263,7 @@ async function kbStageClientMails(day, by, opts) {
   }
 }
 function kbWatchClientMailsErr(cb) {
-  return storage.subscribe('app_config', arr => {
-    const h = (arr || []).find(d => d && d.id === 'clientmails_health');
+  return kbDocSub('app_config', 'clientmails_health', h => {
     cb(h && h.err ? `${h.err} (distrib du ${h.day ? formatDateShort(h.day) : '?'})` : '');
   });
 }
@@ -55850,7 +55920,7 @@ function KooveaHubsCard({
   }, []);
   React.useEffect(() => {
     load();
-    const id = setInterval(load, 120000);
+    const id = setInterval(kbAwake(load), 60 * 60000);
     return () => clearInterval(id);
   }, [load]);
   const setLieu = async (h, lieu) => {
@@ -59232,8 +59302,7 @@ function CaAnalyse({
     fB = kbShiftKey(tB, -len);
   const docsA = React.useMemo(() => (all || []).filter(d => d.date && d.date >= from && d.date <= to).sort((a, b) => a.date.localeCompare(b.date)), [all, from, to]);
   const docsB = React.useMemo(() => (all || []).filter(d => d.date && d.date >= fB && d.date <= tB).sort((a, b) => a.date.localeCompare(b.date)), [all, fB, tB]);
-  React.useEffect(() => storage.subscribe('app_config', arr => {
-    const d = (arr || []).find(x => x.id === 'ca_notes');
+  React.useEffect(() => kbDocSub('app_config', 'ca_notes', d => {
     setNotes(Object.entries(d && d.notes || {}).filter(([, v]) => v && v.date).map(([id, v]) => ({
       ...v,
       id
@@ -64585,7 +64654,7 @@ function KbTodayPage({
       }
     };
     tick();
-    const t = setInterval(tick, 60000);
+    const t = setInterval(kbAwake(tick), 5 * 60000);
     storage.getDoc(`day_${prepDay}_orders`, 'data').then(d => {
       if (!stop) setPo(d && d.orders || []);
     }).catch(() => {
@@ -68790,7 +68859,7 @@ function SuiviGeneralPage({
     session: session
   }), sub === 'pertes' && React.createElement(KbPertesRobPage, {
     session: session
-  }), sub === 'temp' && React.createElement(TempMasterPage, {
+  }), sub === 'temp' && React.createElement(KooveaHubsCard, {
     session: session
   }), sub === 'codes' && React.createElement(BarcodesManagerPage, {
     session: session
@@ -95955,7 +96024,7 @@ function AdminPage({
       } catch (_) {}
     })();
   }, []);
-  React.useEffect(() => storage.subscribe('app_config', arr => setPsStatus(arr.find(d => d.id === 'kbprepa_status') || null)), []);
+  React.useEffect(() => kbDocSub('app_config', 'kbprepa_status', d => setPsStatus(d || null)), []);
   const [v4Result, setV4ResultRaw] = React.useState(() => {
     try {
       const r = JSON.parse(localStorage.getItem('kb_v4_last') || 'null');
@@ -98133,7 +98202,7 @@ function useDlcNextOrders(day) {
       if (!stop) apply(null);
     });
     load();
-    const t = setInterval(load, 120000);
+    const t = setInterval(kbAwake(load), 10 * 60000);
     return () => {
       stop = true;
       clearInterval(t);
@@ -108783,10 +108852,7 @@ function PushComposerPage({
     return () => clearInterval(t);
   }, []);
   React.useEffect(() => {
-    const u = storage.subscribe('app_config', arr => {
-      const d = (arr || []).find(x => x.id === 'prep_presence');
-      setPrepPres(d && d.users || {});
-    });
+    const u = kbDocSub('app_config', 'prep_presence', d => setPrepPres(d && d.users || {}));
     return () => {
       u && u();
     };
@@ -110247,7 +110313,7 @@ function KbMasterComms({
       taskAt: Date.now()
     }, 0);
     beat();
-    const t = setInterval(beat, 60000);
+    const t = setInterval(kbAwake(beat), 60000);
     return () => clearInterval(t);
   }, []);
   React.useEffect(() => storage.subscribe('support_msgs', arr => {
@@ -111053,7 +111119,7 @@ function App() {
       }
     }).catch(() => {});
     beat();
-    const t = setInterval(beat, 60000);
+    const t = setInterval(kbAwake(beat), 60000);
     const v = () => {
       if (document.visibilityState === 'visible') beat();
     };
@@ -111101,7 +111167,7 @@ function App() {
       online: true
     }, 0);
     beat();
-    const t = setInterval(beat, 60000);
+    const t = setInterval(kbAwake(beat), 60000);
     const v = () => {
       if (document.visibilityState === 'visible') beat();
     };
@@ -111408,7 +111474,7 @@ function App() {
       } catch (_) {}
     };
     load();
-    const iv = setInterval(load, 15 * 60 * 1000);
+    const iv = setInterval(kbAwake(load), 15 * 60 * 1000);
     return () => {
       alive = false;
       clearInterval(iv);
@@ -111439,7 +111505,10 @@ function App() {
     if (s.role === 'prep') setTab('prepajour');else if (s.role === 'master' || s.isMaster) setTab('today');else setTab('clients');
   };
   const handleLogout = () => {
-    kbSignOut();
+    const wasMaster = !!(session && session.isMaster);
+    kbSignOut().then(() => {
+      if (wasMaster) kbClearFsCache();
+    }).catch(() => {});
     try {
       localStorage.removeItem('kb_session_v3');
     } catch (e) {}
@@ -112289,9 +112358,6 @@ function App() {
   })), tab === 'infos' && React.createElement(InfosPage, {
     session: effSession,
     currentSite: currentSite
-  }), tab === 'temp' && !effSession.isMaster && BOUTIQUES.includes(currentSite) && React.createElement(TemperaturePage, {
-    session: effSession,
-    currentSite: currentSite
   }), tab === 'nonrecup' && !effSession.isMaster && React.createElement("div", {
     className: "stack"
   }, React.createElement("h1", {
@@ -112344,7 +112410,7 @@ function App() {
     session: effSession
   }), tab === 'minv' && effSession.isMaster && React.createElement(InventoryPage, {
     session: effSession
-  }), tab === 'tempmaster' && effSession.isMaster && React.createElement(TempMasterPage, {
+  }), tab === 'tempmaster' && effSession.isMaster && React.createElement(KooveaHubsCard, {
     session: effSession
   }), tab === 'stats' && effSession.isMaster && React.createElement(StatsPage, {
     session: effSession
@@ -112612,8 +112678,8 @@ const KB_MNAV = [{
     ic: '🧾'
   }, {
     sub: 'temp',
-    l: 'Températures',
-    ic: '🌡️'
+    l: 'Coupures courant (Koovea)',
+    ic: '🔌'
   }, {
     sub: 'codes',
     l: 'Codes-barres',

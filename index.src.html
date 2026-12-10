@@ -37,7 +37,8 @@
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
     import {
       getFirestore, collection, doc, setDoc, getDoc, getDocs,
-      onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction
+      onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate
     } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
     import {
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
@@ -47,6 +48,7 @@
     window.__firebase = {
       initializeApp, getFirestore, collection, doc, setDoc, getDoc, getDocs,
       onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate,
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
       GoogleAuthProvider, signInWithPopup, signOut,
       getFunctions, httpsCallable
@@ -826,7 +828,15 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.30';
+    const APP_VERSION = 'V12.31';
+    // V12.31 — (10/12/2026) 💶 FACTURE FIRESTORE (alerte budget 90 % de 10 € le 10/12) : 64 Go téléchargés + 9,9 M lectures en 10 jours.
+    //   • Cache Firestore persistant (IndexedDB, multi-onglets) : rechargements / nouvelles versions / changements d'écran ne retéléchargent plus tout.
+    //   • app_config : écoute du SEUL document utile (5 endroits écoutaient toute la collection, journaux ancien site compris).
+    //   • Relectures en boucle espacées et coupées quand l'onglet est caché ou la nuit (22h-6h) : robot ancien site 30 s / 5 min,
+    //     hubs Koovea 1 h, alerte report 15 min, synchro 2 min, présence sans battement en arrière-plan.
+    //   • Températures retirées (distrib + master) ; reste « 🔌 Coupures courant (Koovea) ».
+    //   • Apprentissage casiers : jours passés gardés sur le poste (plus 28 jours relus à chaque chargement).
+    //   • Déconnexion master : cache local effacé.
     // V12.30 — (10/12/2026) 📜 Historique › 🍯 CONSIGNES (demande Henry) : calendrier (clic sur un jour = qui a rapporté des bocaux,
     //   où, combien, et quand l'avoir a été fait / pas encore fait), recherche client, export CSV ; stock de bocaux à renvoyer
     //   au fournisseur = dernier 📦 comptage + rapportés − 🚚 envois (rangés dans « consignes », kind envoi/stock, site _FRS).
@@ -2327,6 +2337,14 @@
       kbPrepReset();   // V11.76 — nouvel identifiant anonyme au prochain utilisateur : l'ancienne session Centrale ne sert plus
       try { if (fb && fb.auth) await window.__firebase.signOut(fb.auth); } catch (_) {}
     }
+    // V12.31 — déconnexion MASTER : on efface le cache Firestore local du poste (données clients / PayZen), puis rechargement.
+    async function kbClearFsCache() {
+      try { if (fb && fb.db && window.__firebase.terminate) { await window.__firebase.terminate(fb.db); await window.__firebase.clearIndexedDbPersistence(fb.db); } } catch (e) { console.warn('cache Firestore non effacé', e); }
+      try { location.reload(); } catch (_) {}
+    }
+    // V12.31 — FACTURE : rien ne tourne pour personne. Onglet caché (PC en veille, autre onglet) ou la nuit (22h-6h) → pas de relecture.
+    function kbIdle() { try { if (document.visibilityState === 'hidden') return true; const h = new Date().getHours(); return h >= 22 || h < 6; } catch (_) { return false; } }
+    function kbAwake(fn) { return function () { if (!kbIdle()) return fn.apply(this, arguments); }; }
     // Session locale acceptée seulement si elle correspond au jeton Firebase (anti-falsification localStorage)
     // V9.81 — Accès KBG sécurisé : claim kbSecure posé par kbgLogin (colonne « Acces KBG sécurisé » du registre).
     // Master (admin) = toujours sécurisé. Les droits réels d'écriture restent contrôlés par les règles Firestore.
@@ -2493,7 +2511,15 @@
         const { initializeApp, getFirestore, getAuth, onAuthStateChanged } = window.__firebase;
         if (!fb) {
           const app = initializeApp(FIREBASE_CONFIG);
-          const db = getFirestore(app);
+          // V12.31 — FACTURE : cache local persistant (IndexedDB, plusieurs onglets). Sans lui, chaque ouverture d'écran,
+          //   rechargement ou mise à jour de version retéléchargeait tout (64 Go / 9,9 M lectures du 1er au 10/12).
+          //   Avec lui, une écoute reprise dans les 30 min n'est facturée que pour ce qui a changé (doc Firestore « pricing »).
+          let db = null;
+          try {
+            const F = window.__firebase;
+            if (F.initializeFirestore && F.persistentLocalCache) db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+          } catch (e) { console.warn('Cache Firestore indisponible, mode mémoire', e); }
+          if (!db) db = getFirestore(app);
           const auth = getAuth(app);
           fb = { db, auth, ...window.__firebase };
           window.__app = app;
@@ -3198,13 +3224,23 @@
       });
       return rows;
     }
+    // V12.31 — FACTURE : chaque chargement relisait 28 jours de prépa + commandes (~15 Mo). Les jours passés ne bougent plus :
+    //   leur résultat est gardé sur le poste (localStorage), seuls les jours jamais vus sont relus.
+    const KB_CASL = 'kb_casl1_';
+    function kbCaslGet(d) { try { const v = JSON.parse(localStorage.getItem(KB_CASL + d) || 'null'); return v && Array.isArray(v.p) && Array.isArray(v.u) ? v : null; } catch (_) { return null; } }
+    function kbCaslPut(d, v) { try { localStorage.setItem(KB_CASL + d, JSON.stringify(v)); } catch (_) {} }
+    function kbCaslPurge(dayKey) { try { const lim = addDays(dayKey, -40); Object.keys(localStorage).forEach(k => { if (k.startsWith(KB_CASL) && k.slice(KB_CASL.length) < lim) localStorage.removeItem(k); }); } catch (_) {} }
     async function kbCasCapLearnPrep(dayKey) {
       const pairs = [], pairsU = [];
+      kbCaslPurge(dayKey);
       for (let i = 1; i <= 28; i++) {
         const d = addDays(dayKey, -i);
+        const cached = i >= 2 ? kbCaslGet(d) : null; // la veille peut encore bouger → relue
+        if (cached) { cached.p.forEach(x => pairs.push(x)); cached.u.forEach(x => pairsU.push(x)); continue; }
+        const p0 = pairs.length, u0 = pairsU.length;
         let prep = null, od = null;
-        try { prep = await storage.getAll(`day_${d}_prep`); } catch (_) {}
-        if (!(prep || []).some(x => x.id === 'meta' && x.closed)) continue;
+        try { prep = await storage.getAll(`day_${d}_prep`); } catch (_) { continue; }
+        if (!(prep || []).some(x => x.id === 'meta' && x.closed)) { if (i >= 3) kbCaslPut(d, { p: [], u: [] }); continue; }
         try { od = await storage.getDoc(`day_${d}_orders`, 'data'); } catch (_) {}
         const vol = {}, json = {};
         ((od && od.orders) || []).forEach(o => {
@@ -3222,6 +3258,7 @@
         });
         // V12.01 — casiers VRAIMENT utilisés (casier enregistré à chaque pose) pour le modèle « estimation basse »
         if (kbCasSelf(d)) { try { kbCasDayRows(prep, od, []).forEach(r => pairsU.push([r.v, r.used])); } catch (_) {} }
+        if (i >= 2 && od) kbCaslPut(d, { p: pairs.slice(p0), u: pairsU.slice(u0) });
       }
       if (pairs.length < 20) return null;
       const f = kbCapFit(pairs), ff = pairsU.length >= 20 ? kbCapFitFloor(pairsU) : null;
@@ -4436,7 +4473,7 @@
         const f = () => kbTourLoad(true).then(x => { if (!stop) setC(x); }).catch(() => {});
         f();
         window.addEventListener('kb:tour', f);
-        const iv = setInterval(f, 120000);
+        const iv = setInterval(kbAwake(f), 10 * 60000); // V12.31 — 2 → 10 min, rien quand personne
         return () => { stop = true; window.removeEventListener('kb:tour', f); clearInterval(iv); };
       }, []);
       return c;
@@ -10030,7 +10067,6 @@
       { k: 'pain', ic: '🥖', t: 'Commande pain', d: 'Les pains du jour · commande du pain Pribon (avant 10h la veille)' },
       { k: 'infos', ic: '📋', t: 'Infos du jour', d: 'Messages et consignes de la journée' },
       // V11.83 — température (sortie de la barre du bas) + message au bureau (sorti des Infos du jour)
-      { k: 'temp', ic: '🌡️', t: 'Température', d: 'Relevés du frigo / de la chambre froide', boutique: true },
       { k: 'bureau', ic: '✉️', t: 'Message au bureau', d: 'Besoins en fournitures · problème boutique · autre' },
     ];
     function KbCarnetPage({ session, currentSite, orders, isClosed, consumersByEmail }) {
@@ -10065,7 +10101,7 @@
           {sec === 'retours' && <><KbRollsReturnCard session={session} site={currentSite} /><ConsignesPage session={session} currentSite={currentSite} orders={orders} isClosed={isClosed} consumersByEmail={consumersByEmail} /></>}
           {sec === 'pain' && <KbPainSuivi currentSite={currentSite} session={session} />}
           {sec === 'infos' && <InfosPage session={session} currentSite={currentSite} />}
-          {sec === 'temp' && <TemperaturePage session={session} currentSite={currentSite} />}
+          {/* V12.31 — températures retirées (demande Henry) */}
           {sec === 'bureau' && <DistribMessageCard session={session} currentSite={currentSite} />}
         </div>);
       return (
@@ -15303,7 +15339,7 @@
         }
         setBad(out);
       }, []);
-      React.useEffect(() => { load(); const iv = setInterval(load, 2 * 60000); return () => clearInterval(iv); }, [load]);
+      React.useEffect(() => { load(); const iv = setInterval(kbAwake(load), 15 * 60000); return () => clearInterval(iv); }, [load]); // V12.31 — 2 → 15 min
       if (!bad.length) return null;
       const relance = async (d) => {
         setBusy(true);
@@ -15429,7 +15465,7 @@
         if (on) { setRemote(null); return; }
         let stop = false;
         const ld = () => storage.getDoc('app_config', 'ancien_sync').then(d => { if (!stop) setRemote(d || null); }).catch(() => {});
-        ld(); const t = setInterval(ld, 30000);
+        ld(); const t = setInterval(kbAwake(ld), 2 * 60000); // V12.31 — 30 s → 2 min
         return () => { stop = true; clearInterval(t); };
       }, [on]);
       const hm = (ts) => ts ? new Date(ts).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : '—';
@@ -15504,7 +15540,7 @@
         if (local) return;
         let stop = false;
         const ld = () => storage.getDoc('app_config', 'ancien_sync').then(d => { if (!stop) setRemote(d || null); }).catch(() => {});
-        ld(); const t = setInterval(ld, 30000);
+        ld(); const t = setInterval(kbAwake(ld), 2 * 60000); // V12.31 — 30 s → 2 min
         return () => { stop = true; clearInterval(t); };
       }, [!!local]);
       React.useEffect(() => { let stop = false; setArch(null); storage.getDoc('app_config', 'ancien_sync_' + day).then(d => { if (!stop) setArch(d || false); }).catch(() => { if (!stop) setArch(false); }); return () => { stop = true; }; }, [day]);
@@ -15514,7 +15550,7 @@
       const manDay = v && v.day;
       React.useEffect(() => { if (!manDay) return; let stop = false; setMan({});
         const ld = () => storage.getDoc('app_config', 'ancien_manual_' + manDay).then(d => { if (!stop) setMan(d || {}); }).catch(() => {});
-        ld(); const t = setInterval(ld, 20000); return () => { stop = true; clearInterval(t); }; }, [manDay]);
+        ld(); const t = setInterval(kbAwake(ld), 2 * 60000); return () => { stop = true; clearInterval(t); }; }, [manDay]); // V12.31 — 20 s → 2 min
       const modeBar = (
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
           <button className={mode === 'live' ? 'btn-primary' : 'btn-secondary'} style={{ fontSize: 13, padding: '6px 10px' }} onClick={() => setMode('live')}>🟢 En direct{liveV ? ' · prépa du ' + formatDateShort(liveV.day) : ''}</button>
@@ -15589,7 +15625,7 @@
       const [busy, setBusy] = React.useState('');
       const load = React.useCallback(() => { flPost({ action: 'rungis_ancien_status', day }).then(r => setSt(r && r.ok ? r.result : null)).catch(() => setSt(null)); }, [day]);
       const running = st && st.state === 'en cours';
-      React.useEffect(() => { load(); const t = setInterval(load, running ? 8000 : 30000); return () => clearInterval(t); }, [load, running]);
+      React.useEffect(() => { load(); const t = setInterval(kbAwake(load), running ? 30000 : 5 * 60000); return () => clearInterval(t); }, [load, running]); // V12.31 — 8 s/30 s → 30 s/5 min
       const [jf, setJf] = React.useState('');
       const [jq, setJq] = React.useState('');
       const run = async (dry) => {
@@ -19909,7 +19945,7 @@
       const ready = flRows !== null && Object.keys(flIdx).length > 0;
       // V9.59f — concordances manuelles (nom du fichier → produit du Sheet FL / « pas de MU »), gardées dans l'appli
       const [alias, setAlias] = React.useState({});
-      React.useEffect(() => { const u = storage.subscribe('app_config', arr => { const d = (arr || []).find(x => x.id === 'mu_alias'); setAlias((d && d.map) || {}); }); return u; }, []);
+      React.useEffect(() => { const u = kbDocSub('app_config', 'mu_alias', d => setAlias((d && d.map) || {})); return u; }, []); // V12.31 — un seul document, plus toute la collection
       const [lastInput, setLastInput] = React.useState(null);
       const [pick, setPick] = React.useState({});
       const [showAlias, setShowAlias] = React.useState(false);
@@ -22706,8 +22742,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
     // V9.91 — état du dernier dépôt des mails clients (erreur affichée en rouge dans Pilotage)
     function kbWatchClientMailsErr(cb) {
-      return storage.subscribe('app_config', (arr) => {
-        const h = (arr || []).find(d => d && d.id === 'clientmails_health');
+      return kbDocSub('app_config', 'clientmails_health', (h) => { // V12.31 — un seul document
         cb(h && h.err ? `${h.err} (distrib du ${h.day ? formatDateShort(h.day) : '?'})` : '');
       });
     }
@@ -29585,7 +29620,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           else setSt(prev => ({ ...prev, loading: false, err: (r && r.error) || 'Erreur Koovea (hubs)' }));
         } catch (e) { setSt(prev => ({ ...prev, loading: false, err: kbErrMsg ? kbErrMsg(e) : e.message })); }
       }, []);
-      React.useEffect(() => { load(); const id = setInterval(load, 120000); return () => clearInterval(id); }, [load]);
+      React.useEffect(() => { load(); const id = setInterval(kbAwake(load), 60 * 60000); return () => clearInterval(id); }, [load]); // V12.31 — hubs : 1 fois par heure (on veut juste savoir s'il y a coupure)
       const setLieu = async (h, lieu) => {
         setBusy(h.id);
         try {
@@ -31151,8 +31186,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const docsA = React.useMemo(() => (all || []).filter(d => d.date && d.date >= from && d.date <= to).sort((a, b) => a.date.localeCompare(b.date)), [all, from, to]);
       const docsB = React.useMemo(() => (all || []).filter(d => d.date && d.date >= fB && d.date <= tB).sort((a, b) => a.date.localeCompare(b.date)), [all, fB, tB]);
 
-      React.useEffect(() => storage.subscribe('app_config', arr => {
-        const d = (arr || []).find(x => x.id === 'ca_notes');
+      React.useEffect(() => kbDocSub('app_config', 'ca_notes', d => { // V12.31 — un seul document
         setNotes(Object.entries((d && d.notes) || {}).filter(([, v]) => v && v.date).map(([id, v]) => ({ ...v, id })).sort((a, b) => (b.date || '').localeCompare(a.date || '')));
       }), []);
       // Manquants signalés en prépa (avec motifs) pour les dates des deux périodes
@@ -33121,7 +33155,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           const [m, d, pn] = await Promise.all([storage.getDoc(`day_${prepDay}_prep`, 'meta').catch(() => null), storage.getDoc(`day_${prepDay}_prep`, 'dromy').catch(() => null), storage.getDoc('app_config', 'painbdp_' + prepDay).catch(() => null)]);
           if (!stop) { setMeta(m || {}); setDromy(d || null); setPainDoc(pn || null); }
         };
-        tick(); const t = setInterval(tick, 60000);
+        tick(); const t = setInterval(kbAwake(tick), 5 * 60000); // V12.31 — 1 → 5 min
         storage.getDoc(`day_${prepDay}_orders`, 'data').then(d => { if (!stop) setPo((d && d.orders) || []); }).catch(() => { if (!stop) setPo([]); });
         return () => { stop = true; clearInterval(t); };
       }, [prepDay]);
@@ -34579,7 +34613,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           {sub === 'stats' && <StatsPage session={session} />}
           {sub === 'manq'  && <ManquantsHistoryPage session={session} />}
           {sub === 'pertes' && <KbPertesRobPage session={session} />}
-          {sub === 'temp'  && <TempMasterPage session={session} />}
+          {sub === 'temp'  && <KooveaHubsCard session={session} />}
           {sub === 'codes' && <BarcodesManagerPage session={session} />}
           {sub === 'dromy' && <DromyPilotagePage session={session} />}
           {sub === 'dromyfact' && <DromyFacturationPage session={session} />}
@@ -43254,7 +43288,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [psAuto, setPsAuto] = React.useState(true);
       const [psStatus, setPsStatus] = React.useState(null);
       React.useEffect(() => { (async () => { try { const d = await storage.getDoc('app_config', 'kbprepa'); if (d) { if (d.url && !psUrl) setPsUrl(d.url); if (typeof d.test === 'boolean') setPsTest(d.test); setPsAuto(d.auto !== false); } } catch (_) {} })(); }, []);
-      React.useEffect(() => storage.subscribe('app_config', arr => setPsStatus(arr.find(d => d.id === 'kbprepa_status') || null)), []);
+      React.useEffect(() => kbDocSub('app_config', 'kbprepa_status', d => setPsStatus(d || null)), []);
       // V10.02 (+) — résultat du dernier chargement MÉMORISÉ (la page se recharge 1 s après un chargement pour une autre date :
       //   avant, l'alerte rouge « N client(s) inconnu(s) » disparaissait aussitôt). Reste affiché jusqu'à ✕.
       const [v4Result, setV4ResultRaw] = React.useState(() => { try { const r = JSON.parse(localStorage.getItem('kb_v4_last') || 'null'); return r && r.dayKey ? r : null; } catch (_) { return null; } });
@@ -44519,7 +44553,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         }
         let stop = false;
         const load = () => storage.getDoc(`day_${day}_orders`, 'data').then(d => { if (!stop) apply(d); }).catch(() => { if (!stop) apply(null); });
-        load(); const t = setInterval(load, 120000);
+        load(); const t = setInterval(kbAwake(load), 10 * 60000); // V12.31 — repli seulement
         return () => { stop = true; clearInterval(t); };
       }, [day]);
       return st;
@@ -48382,7 +48416,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [prepPres, setPrepPres] = React.useState({});
       const [, tickPres] = React.useState(0);
       React.useEffect(() => { const t = setInterval(() => tickPres(x => x + 1), 30000); return () => clearInterval(t); }, []);
-      React.useEffect(() => { const u = storage.subscribe('app_config', arr => { const d = (arr || []).find(x => x.id === 'prep_presence'); setPrepPres((d && d.users) || {}); }); return () => { u && u(); }; }, []);
+      React.useEffect(() => { const u = kbDocSub('app_config', 'prep_presence', d => setPrepPres((d && d.users) || {})); return () => { u && u(); }; }, []);
       // V10.01 (+) — « connectés sur la prépa » : app_config/prep_presence n'est plus écrit par les codes prépa (règles Firestore :
       //   app_config réservé au master) → on lit AUSSI kb_presence (battement 60 s de chaque appareil, tous écrans dont Manquants & ND).
       const [kbPres, setKbPres] = React.useState([]);
@@ -48897,7 +48931,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
       const mount = React.useRef(Date.now());
       const online = useKbMastersOnline();
       // présence « dans le Master » (pour que l'équipe voie Henry en ligne) — toutes les 60 s
-      React.useEffect(() => { const beat = () => kbPresence(session, { page: 'master', task: 'Master', taskAt: Date.now() }, 0); beat(); const t = setInterval(beat, 60000); return () => clearInterval(t); }, []);
+      React.useEffect(() => { const beat = () => kbPresence(session, { page: 'master', task: 'Master', taskAt: Date.now() }, 0); beat(); const t = setInterval(kbAwake(beat), 60000); return () => clearInterval(t); }, []);
       React.useEffect(() => storage.subscribe('support_msgs', (arr) => {
         const L = (arr || []).sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 80);
         setSup(prev => {
@@ -49113,7 +49147,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
         if (!session || session.role !== 'prep' || !session.name) return;
         const beat = () => storage.setDoc('app_config', 'prep_presence', { users: { [session.name]: { at: Date.now(), page: 'prepa' } } }).catch(() => {});
         beat();
-        const t = setInterval(beat, 60000);
+        const t = setInterval(kbAwake(beat), 60000); // V12.31 — pas de battement quand l'onglet est caché / la nuit
         const v = () => { if (document.visibilityState === 'visible') beat(); };
         document.addEventListener('visibilitychange', v);
         return () => { clearInterval(t); document.removeEventListener('visibilitychange', v); };
@@ -49147,7 +49181,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
         if (!session || !session.name || session._masterView) return;
         const beat = () => kbPresence(session, { site: currentSite || (session.role === 'prep' ? 'ENTREPOT' : ''), page: tab || '', online: true }, 0);
         beat();
-        const t = setInterval(beat, 60000);
+        const t = setInterval(kbAwake(beat), 60000); // V12.31 — pas de battement quand l'onglet est caché / la nuit
         const v = () => { if (document.visibilityState === 'visible') beat(); };
         document.addEventListener('visibilitychange', v);
         return () => { clearInterval(t); document.removeEventListener('visibilitychange', v); };
@@ -49386,7 +49420,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
         if (!session) return;
         let alive = true;
         const load = async () => { try { const d = await storage.getDoc('app_config', 'ui_theme'); if (alive && d && d.theme && d.theme !== kbThemeId()) kbThemeApply(d.theme); } catch (_) {} };
-        load(); const iv = setInterval(load, 15 * 60 * 1000);
+        load(); const iv = setInterval(kbAwake(load), 15 * 60 * 1000);
         return () => { alive = false; clearInterval(iv); };
       }, [session && session.role, session && session.name]);
       React.useEffect(() => {
@@ -49405,7 +49439,8 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
         else setTab('clients');
       };
       const handleLogout = () => {
-        kbSignOut();
+        const wasMaster = !!(session && session.isMaster);
+        kbSignOut().then(() => { if (wasMaster) kbClearFsCache(); }).catch(() => {});
         try { localStorage.removeItem('kb_session_v3'); } catch(e){}
         try { sessionStorage.removeItem('kb_session_v2'); } catch(e){}
         setSession(null);
@@ -49915,7 +49950,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
           {tab === 'consignes' && <ConsignesPage session={effSession} currentSite={currentSite} orders={orders} isClosed={isClosed} consumersByEmail={consumersByEmail} />}
           {tab === 'followup' && (effSession.isMaster ? <FollowUpPage session={effSession} currentSite={currentSite} consumersByEmail={consumersByEmail} /> : <KbCarnetPage session={effSession} currentSite={currentSite} orders={orders} isClosed={isClosed} consumersByEmail={consumersByEmail} />)}
           {tab === 'infos' && <InfosPage session={effSession} currentSite={currentSite} />}
-          {tab === 'temp' && !effSession.isMaster && BOUTIQUES.includes(currentSite) && <TemperaturePage session={effSession} currentSite={currentSite} />}
+          {/* V12.31 — températures retirées (demande Henry) */}
           {tab === 'nonrecup' && !effSession.isMaster && <div className="stack"><h1 style={{ margin: '2px 0' }}>📞 Non récupérés · {currentSite}</h1><NonRecupSubPage session={effSession} currentSite={currentSite} consumersByEmail={consumersByEmail} /></div>}
           {tab === 'closure' && <ClosurePage session={effSession} currentSite={currentSite} orders={orders} consumersByEmail={consumersByEmail} isClosed={isClosed} onReopen={() => {}} />}
           </React.Fragment>
@@ -49933,7 +49968,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
           {tab === 'manqhist' && effSession.isMaster && <ManquantsHistoryPage session={effSession} />}
           {tab === 'histo' && effSession.isMaster && <HistoryPage session={effSession} />}
           {tab === 'minv' && effSession.isMaster && <InventoryPage session={effSession} />}
-          {tab === 'tempmaster' && effSession.isMaster && <TempMasterPage session={effSession} />}
+          {tab === 'tempmaster' && effSession.isMaster && <KooveaHubsCard session={effSession} />}
           {tab === 'stats' && effSession.isMaster && <StatsPage session={effSession} />}
           {tab === 'admin' && effSession.isMaster && <AdminPage session={effSession} adminEmail={effSession.adminEmail || ''} ordersMeta={ordersMeta} productsMeta={productsMeta} consumersMeta={consumersMeta} catalogueMeta={catalogueMeta} />}
 
@@ -50037,7 +50072,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
         { sub: 'rungis', l: 'Camion Rungis (suivi · GPS · clé TomTom)', ic: '🚚' },
         { sub: 'dromy', l: 'Dromy : envoi & étiquettes', ic: '🛵' },
         { sub: 'dromyfact', l: 'Factures Dromy', ic: '🧾' },
-        { sub: 'temp', l: 'Températures', ic: '🌡️' },
+        { sub: 'temp', l: 'Coupures courant (Koovea)', ic: '🔌' },
         { sub: 'codes', l: 'Codes-barres', ic: '🏷️' },
         { sub: 'lieux', l: 'Lieux & horaires boutiques', ic: '📍' },
         { sub: 'horaires', l: 'Horaires de commande', ic: '🕙' },
