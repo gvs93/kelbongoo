@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.35) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.36) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -746,7 +746,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.35';
+const APP_VERSION = 'V12.36';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -47482,6 +47482,77 @@ function PrepaDuJourPage({
     }
     return out;
   };
+  const claimRef = (site, v) => fb.doc(fb.db, `day_${day}_prep`, 'cn|' + encId(site + '||' + v));
+  const casClaimTx = async (site, client, v) => {
+    if (!firebaseConfigured || !fb.runTransaction) throw new Error('hors ligne');
+    const ck = CK(site, client);
+    let res = {
+      ok: false,
+      owner: '',
+      out: undefined
+    };
+    await fb.runTransaction(fb.db, async tx => {
+      const cs = await tx.get(claimRef(site, v)),
+        snap = await tx.get(casRef(ck));
+      const owner = cs.exists() ? String((cs.data() || {}).client || '') : '';
+      if (owner && owner !== client) {
+        res = {
+          ok: false,
+          owner,
+          out: undefined
+        };
+        return;
+      }
+      const cur = snap.exists() ? snap.data() : null,
+        l = casBase(site, client, cur);
+      if (l.includes(v)) {
+        res = {
+          ok: true,
+          owner: '',
+          out: undefined
+        };
+        return;
+      }
+      const nx = {
+        ...casKeep(cur),
+        nums: [...l, v],
+        act: v
+      };
+      tx.set(claimRef(site, v), {
+        client,
+        site,
+        num: v,
+        by: user,
+        _ts: Date.now()
+      });
+      tx.set(casRef(ck), {
+        ...nx,
+        by: user,
+        _ts: Date.now()
+      });
+      res = {
+        ok: true,
+        owner: '',
+        out: nx
+      };
+    });
+    if (res.out) {
+      try {
+        kbPrepLog(`day_${day}_prep`, 'cs|' + encId(ck), 'set', {
+          ...res.out,
+          by: user
+        });
+      } catch (_) {}
+    }
+    return res;
+  };
+  const casUnclaim = (site, client, v) => {
+    if (!firebaseConfigured || !fb.runTransaction) return Promise.resolve();
+    return fb.runTransaction(fb.db, async tx => {
+      const cs = await tx.get(claimRef(site, v));
+      if (cs.exists() && String((cs.data() || {}).client || '') === client) tx.delete(claimRef(site, v));
+    }).catch(() => {});
+  };
   const prepReady = () => !!day && prep._day === day && rowsDay === day && !prepErr && prep.presence !== undefined;
   const casOfKey = (key, v) => {
     if (v !== 'done' && v !== 'partiel' && v !== 'count') return {};
@@ -49013,7 +49084,7 @@ function PrepaDuJourPage({
     setCasErr('');
   };
   const casFail = e => showToast('⚠️ Casier non enregistré : ' + (e && e.message || e) + ' — réessaie');
-  const giveCasier = (site, client, num) => {
+  const giveCasier = (site, client, num, isAuto) => {
     const v = String(num).trim();
     if (!/^\d{1,4}$/.test(v) || parseInt(v, 10) < 1) {
       setCasErr('Numéro invalide.');
@@ -49029,20 +49100,43 @@ function PrepaDuJourPage({
       setCasErr(`Casier ${v} déjà pris par ${own} à ${site}. Choisis un autre numéro.`);
       return false;
     }
-    const n = parseInt(v, 10),
-      c = (prep.counters[site] ?? 0) || 0;
-    if (n > c) wCounter(site, n);
-    casTx(CK(site, client), x => {
-      const l = casBase(site, client, x);
-      if (l.includes(v)) return undefined;
-      return {
-        ...casKeep(x),
-        nums: [...l, v],
-        act: v
-      };
-    }).then(o => {
-      if (o) showToast(`📦 ${kbCasName(v)} pour ${client.split(' ')[0]} (${site}) → on pose dedans`);
-    }).catch(casFail);
+    const tryGive = async (v0, left, taken) => {
+      const n = parseInt(v0, 10),
+        c = (prep.counters[site] ?? 0) || 0;
+      if (n > c) wCounter(site, n);
+      let r;
+      try {
+        r = await casClaimTx(site, client, v0);
+      } catch (e) {
+        if (e && /permission/i.test(String(e.code || e.message))) {
+          const o = await casTx(CK(site, client), x => {
+            const l = casBase(site, client, x);
+            if (l.includes(v0)) return undefined;
+            return {
+              ...casKeep(x),
+              nums: [...l, v0],
+              act: v0
+            };
+          });
+          if (o) showToast(`📦 ${kbCasName(v0)} pour ${client.split(' ')[0]} (${site}) → on pose dedans`);
+          return;
+        }
+        throw e;
+      }
+      if (r.ok) {
+        if (r.out) showToast(`📦 ${kbCasName(v0)} pour ${client.split(' ')[0]} (${site}) → on pose dedans`);
+        return;
+      }
+      if (isAuto && left > 0) {
+        const own = casOwners(site),
+          tk = new Set([...taken, v0]);
+        let m = Math.max(n, ...[...tk].map(x => parseInt(x, 10) || 0)) + 1;
+        while (own[String(m)] || tk.has(String(m))) m++;
+        return tryGive(String(m), left - 1, tk);
+      }
+      showToast(`⛔ Casier ${v0} vient d'être pris par ${r.owner} (autre tablette) : choisis un autre n°`);
+    };
+    tryGive(v, 5, new Set()).catch(casFail);
     casDone();
     return true;
   };
@@ -49124,7 +49218,10 @@ function PrepaDuJourPage({
         freed: [...(x && x.freed || []), n]
       };
     }).then(o => {
-      if (o) showToast(`Casier ${n} retiré de ${client.split(' ')[0]} — n° ${n} libre`);
+      if (o) {
+        casUnclaim(site, client, n);
+        showToast(`Casier ${n} retiré de ${client.split(' ')[0]} — n° ${n} libre`);
+      }
     }).catch(casFail);
   };
   const removeCasier = (client, idx) => removeCasierFor(curSite, client, idx);
@@ -51598,7 +51695,7 @@ function PrepaDuJourPage({
       onClick: () => giveCagette(site, client)
     }, "🧺 + Cagette ", nextCagette(site).slice(1), React.createElement("small", null, "casiers pleins, juste 1-2 produits de plus : pas de nouveau roll")), React.createElement("button", {
       className: "pdj-cpbtn",
-      onClick: () => giveCasier(site, client, auto)
+      onClick: () => giveCasier(site, client, auto, true)
     }, "⚡ Automatique → Casier ", auto, React.createElement("small", null, "prochain numéro libre à ", site)), React.createElement("div", {
       className: "pdj-cplbl"
     }, "✍️ Ou choisir le numéro :"), React.createElement("div", {
