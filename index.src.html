@@ -828,7 +828,12 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.33';
+    const APP_VERSION = 'V12.34';
+    // V12.34 — (11/12/2026) ✉️ MAIL « RETOURS PDP EN RETARD » LISIBLE (demande Henry) : un bloc par personne à relancer —
+    //   🚚 pas récupéré (→ demander au chauffeur, ex. Corneliu, pourquoi), 📦 récupéré pas déposé à PDP (→ chauffeur),
+    //   🏭 arrivé à PDP pas traité (→ prépa PDP), ❌ pas trouvé. Chaque ligne : lieu, produit, client, « demandé le … par … »,
+    //   récup prévue / récupéré / déposé le …, jours de retard. Les COMMANDES NON RÉCUPÉRÉES renvoyées à PDP sont incluses
+    //   (étapes chauffeur). Mail HTML propre + texte de secours ; même destinataires (rr@ + hg@), même envoi 1×/jour.
     // V12.33 — (11/12/2026) 💶 FACTURE : PLUS DE PHOTOS (demande Henry). • Retours PDP (chauffeur) : comptage seul par cagette
     //   (« ✓ Cagette prise » sans photo), plus de bouton 📷 pour les autres retours ni de « Aucune photo » ; pdp_photos garde le
     //   comptage SANS image (mail « moins que prévu » inchangé). Écoute pdp_photos limitée aux 4 derniers jours côté Firestore
@@ -1996,32 +2001,63 @@
     // Un retour est récupéré par le chauffeur à la prochaine distribution du lieu, puis
     // traité à l'entrepôt le lendemain au plus tard. Au-delà → en retard (déclenche l'alerte).
     // Ex : STB signalé samedi → récup mercredi → alerte si non traité dès jeudi.
-    function computeOverduePdpReturns(manualReturns) {
+    // V12.34 — chaque retour en retard porte son ÉTAPE (qui doit agir) : 'recup' (chauffeur : pas récupéré),
+    //   'depot' (chauffeur : récupéré, pas déposé à PDP), 'traite' (prépa PDP : déposé, pas traité), 'notfound' (pas trouvé).
+    //   + les commandes NON RÉCUPÉRÉES renvoyées à PDP (followups forceReturnPdp) côté chauffeur, si `followups` est fourni.
+    function kbPdpDays(a, b) { try { return Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 86400000); } catch (_) { return 0; } }
+    function kbPdpIsoDay(iso) { try { const d = new Date(iso); return isNaN(d) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; } catch (_) { return ''; } }
+    function computeOverduePdpReturns(manualReturns, followups) {
       const today = todayKey();
       const out = [];
+      const atPdp = (x) => String((x && x.site) || '').toUpperCase() === 'PDP';
       for (const r of (manualReturns || [])) {
         if (r.status === 'treated') continue;
-        // « missing » = produit introuvable à la récup → problème immédiat, toujours alerté.
-        if (r.status === 'missing') {
-          out.push({
-            id: r.id, site: r.site, produit: r.produit || r.productLabel,
-            qty: r.qty || 1, dlc: r.dlc || '', day: r.day,
-            status: 'missing', recovery: null, deadline: today,
-            recoveredAt: r.recoveredAt || '', recoveredBy: r.recoveredBy || '', depositedAt: r.depositedAt || '', depositedBy: r.depositedBy || '',
-          });
+        const base = {
+          id: r.id, src: 'manual', site: r.site, produit: r.produit || r.productLabel, producteur: r.producteur || '',
+          qty: r.qty || 1, dlc: r.dlc || '', day: r.day, client: r.clientName || '', askedBy: r.createdBy || '',
+          motif: r.kind === 'rolls' ? 'Contenants vides (rolls / dollies / cagettes)' : (r.anomalyLabel || 'Retour PDP'),
+          recoveredAt: r.recoveredAt || '', recoveredBy: r.recoveredBy || '', depositedAt: r.depositedAt || '', depositedBy: r.depositedBy || '',
+        };
+        // « missing » / « notfound » = produit introuvable à la récup → problème immédiat, toujours alerté.
+        if (r.status === 'missing' || r.status === 'notfound') { out.push({ ...base, status: r.status, step: 'notfound', recovery: null, deadline: today, late: 0 }); continue; }
+        if (r.status === 'deposited' || atPdp(r)) {
+          const d0 = kbPdpIsoDay(r.depositedAt) || r.day || today, deadline = addDays(d0, 1);
+          if (today >= deadline) out.push({ ...base, status: r.status, step: 'traite', recovery: d0, deadline, late: kbPdpDays(d0, today) });
+          continue;
+        }
+        if (r.status === 'recovered' || r.status === 'verified') {
+          const d0 = kbPdpIsoDay(r.recoveredAt) || r.day || today, deadline = addDays(d0, 1);
+          if (today >= deadline) out.push({ ...base, status: r.status, step: 'depot', recovery: d0, deadline, late: kbPdpDays(d0, today) });
           continue;
         }
         const recovery = r.pickupDate || nextDistribDateForSite(r.site, r.day);
         if (!recovery) continue;
         const deadline = addDays(recovery, 1); // lendemain de la récup
-        if (today >= deadline) {
-          out.push({
-            id: r.id, site: r.site, produit: r.produit || r.productLabel,
-            qty: r.qty || 1, dlc: r.dlc || '', day: r.day,
-            status: r.status || 'pending', recovery, deadline,
-            recoveredAt: r.recoveredAt || '', recoveredBy: r.recoveredBy || '', depositedAt: r.depositedAt || '', depositedBy: r.depositedBy || '', // V12.20
-          });
+        if (today >= deadline) out.push({ ...base, status: r.status || 'pending', step: 'recup', recovery, deadline, late: kbPdpDays(recovery, today) });
+      }
+      // Commandes non récupérées renvoyées à PDP : étapes chauffeur seulement (le traitement est suivi ligne par ligne en prépa).
+      for (const f of (followups || [])) {
+        if (!f || !f.forceReturnPdp || !Array.isArray(f.items) || !f.items.length || atPdp(f)) continue;
+        if (KB_FU_TERMINAL.includes(f.status) || !kbPdpReady(f) || f.pdpDepositedAt) continue;
+        const its = f.items.filter(it => it && it.produit);
+        const n = its.reduce((t, it) => t + Math.max(1, Number(it.qty) || 1), 0);
+        const base = {
+          id: 'fu_' + (f.orderId || f.id), src: 'order', site: f.site, client: f.consumer_name || '',
+          produit: its.slice(0, 3).map(it => it.produit + ((Number(it.qty) || 1) > 1 ? ' ×' + it.qty : '')).join(', ') + (its.length > 3 ? ` + ${its.length - 3} autre(s)` : ''),
+          producteur: '', qty: 1, nItems: n, dlc: '', day: f.distribDate || f.day || '', askedBy: f.decidedBy || f.pdpReadyBy || '',
+          motif: `Commande non récupérée (distrib du ${formatDateShort(f.distribDate || f.day || '')})`,
+          recoveredAt: f.pdpRecoveredAt || '', recoveredBy: f.pdpRecoveredBy || '', depositedAt: '', depositedBy: '',
+        };
+        if (f.pdpRecoveredAt) {
+          const d0 = kbPdpIsoDay(f.pdpRecoveredAt), deadline = addDays(d0, 1);
+          if (today >= deadline) out.push({ ...base, status: 'recovered', step: 'depot', recovery: d0, deadline, late: kbPdpDays(d0, today) });
+          continue;
         }
+        const asked = kbPdpIsoDay(f.pdpReadyAt) || kbPdpIsoDay(f.decidedAt) || base.day || today;
+        const recovery = nextDistribDateForSite(f.site, asked);
+        if (!recovery) continue;
+        const deadline = addDays(recovery, 1);
+        if (today >= deadline) out.push({ ...base, day: asked, status: 'pending', step: 'recup', recovery, deadline, late: kbPdpDays(recovery, today) });
       }
       return out;
     }
@@ -2120,28 +2156,70 @@
     // V12.20 — où en est un retour : pas récupéré / récupéré par X le … (pas déposé) / déposé à PDP le …
     function kbPdpWhere(it) {
       const dt = (iso) => { try { return new Date(iso).toLocaleString('fr-FR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' }); } catch (_) { return String(iso || '').slice(0, 16); } };
-      if (it.status === 'missing' || it.status === 'notfound') return '❌ pas trouvé par le chauffeur' + (it.recoveredBy ? ' (' + it.recoveredBy + ')' : '');
+      if (it.step === 'notfound' || it.status === 'missing' || it.status === 'notfound') return '❌ pas trouvé par le chauffeur' + (it.recoveredBy ? ' (' + it.recoveredBy + ')' : '');
       if (it.depositedAt) return `🏭 déposé à PDP le ${dt(it.depositedAt)}${it.depositedBy ? ' par ' + it.depositedBy : ''} → à traiter par la prépa`;
       if (it.recoveredAt) return `🚚 récupéré le ${dt(it.recoveredAt)}${it.recoveredBy ? ' par ' + it.recoveredBy : ''} · PAS ENCORE DÉPOSÉ à PDP`;
       return '⏳ pas encore récupéré par le chauffeur';
     }
-    async function sendPdpAlert(items) {
-      const lines = items.map(it =>
-        `• ${it.site} — ${it.produit}${it.qty > 1 ? ' ×' + it.qty : ''}` +
-        ` · signalé le ${formatDateShort(it.day)}` +
-        (it.dlc ? ` · DLC ${formatDateShort(it.dlc)}` : '') +
-        ` · ${kbPdpWhere(it)}`
-      ).join('\n');
-      const subject = `⚠️ Retours PDP non traités (${items.length})`;
-      const body =
-        `Bonjour,\n\nLes retours PDP suivants n'ont pas été traités par les préparateurs dans les délais ` +
-        `(récupération attendue à la distribution suivante du lieu, traitement entrepôt le lendemain max) :\n\n` +
-        `${lines}\n\nMerci de les traiter (remise en rayon, envoi ROB, partage équipe ou perte).\n\n— App Distribution Kelbongoo`;
-
-      // Envoi SERVEUR uniquement (MailApp via proxy) — jamais de mailto / ouverture Gmail.
-      // ⚠️ `to` doit être une CHAÎNE (destinataires séparés par des virgules) : MailApp.sendEmail
-      // accepte une string « a@x, b@y » mais pas un tableau JS. Un tableau = envoi muet qui échoue.
-      return await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: PDP_ALERT_EMAILS.join(', '), subject, body });
+    // V12.34 — MAIL « retours PDP en retard » LISIBLE : un bloc par personne à relancer (chauffeur / prépa PDP),
+    //   une ligne par retour avec lieu, produit, client, demandé le … par …, récup prévue / récupéré / déposé le …, retard.
+    function kbPdpDriverName(items, extraNames) {
+      const seen = [...(items || []).filter(x => x.recoveredBy && x.recoveredAt).map(x => [x.recoveredAt, x.recoveredBy]), ...(extraNames || [])]
+        .filter(x => x[1] && !/master/i.test(x[1])).sort((a, b) => String(b[0]).localeCompare(String(a[0])));
+      const names = []; seen.forEach(x => { const n = String(x[1]).trim(); if (n && !names.includes(n) && names.length < 2) names.push(n); });
+      return names.join(' / ');
+    }
+    const KB_PDP_STEPS = {
+      recup: { ic: '🚚', col: '#b71c1c', bg: '#ffebee', t: 'Pas récupéré en boutique', who: (drv) => `À demander à ${drv || 'au chauffeur'} : pourquoi pas récupéré ?` },
+      depot: { ic: '📦', col: '#e65100', bg: '#fff3e0', t: 'Récupéré mais pas déposé à PDP', who: (drv) => `À demander à ${drv || 'au chauffeur'} : pourquoi pas déposé à PDP ?` },
+      traite: { ic: '🏭', col: '#1565c0', bg: '#e3f2fd', t: 'Arrivé à PDP mais pas traité', who: () => 'À demander à la prépa PDP : pourquoi pas traité ?' },
+      notfound: { ic: '❌', col: '#4a148c', bg: '#f3e5f5', t: 'Pas trouvé par le chauffeur', who: (drv) => `À vérifier avec la boutique et ${drv || 'le chauffeur'} : où est le produit ?` },
+    };
+    function kbPdpAlertParts(items, drv) {
+      const esc = (x) => String(x == null ? '' : x).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      const dt = (iso) => { try { return new Date(iso).toLocaleString('fr-FR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' }); } catch (_) { return String(iso || '').slice(0, 16); } };
+      const dd = (k) => k ? new Date(k + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'short', day: '2-digit', month: '2-digit' }) : '—';
+      const lateTxt = (n) => n > 0 ? `${n} j de retard` : 'à faire';
+      const order = ['recup', 'depot', 'traite', 'notfound'];
+      const groups = order.map(k => ({ k, S: KB_PDP_STEPS[k], L: (items || []).filter(x => (x.step || 'recup') === k).sort((a, b) => (b.late || 0) - (a.late || 0) || String(a.site).localeCompare(String(b.site))) })).filter(g => g.L.length);
+      const when = (x) => x.step === 'recup' ? `Récup prévue le ${dd(x.recovery)}`
+        : x.step === 'depot' ? `Récupéré le ${dt(x.recoveredAt)}${x.recoveredBy ? ' par ' + x.recoveredBy : ''}`
+        : x.step === 'traite' ? (x.depositedAt ? `Déposé à PDP le ${dt(x.depositedAt)}${x.depositedBy ? ' par ' + x.depositedBy : ''}` : 'Retour fait directement à PDP')
+        : (x.recoveredBy ? `Signalé pas trouvé par ${x.recoveredBy}` : 'Signalé pas trouvé');
+      const asked = (x) => `Demandé le ${dd(x.day)}${x.askedBy ? ' par ' + x.askedBy : ''}`;
+      const qtyTxt = (x) => x.src === 'order' ? ` (${x.nItems} article${x.nItems > 1 ? 's' : ''})` : (x.qty > 1 ? ' ×' + x.qty : '');
+      // HTML
+      const card = (x) => `<tr><td style="padding:10px 12px;border-bottom:1px solid #eee;vertical-align:top;width:54px"><div style="background:#263238;color:#fff;border-radius:8px;font-weight:800;font-size:14px;text-align:center;padding:6px 4px">${esc(x.site)}</div></td>`
+        + `<td style="padding:10px 12px;border-bottom:1px solid #eee;vertical-align:top">`
+        + `<div style="font-size:16px;font-weight:800;color:#111">${esc(x.produit)}${esc(qtyTxt(x))}${x.producteur ? `<span style="font-weight:400;color:#777"> · ${esc(x.producteur)}</span>` : ''}</div>`
+        + `<div style="font-size:14px;color:#333;margin-top:2px">${x.client ? '👤 ' + esc(x.client) + ' · ' : ''}${esc(x.motif || 'Retour PDP')}${x.dlc ? ' · DLC ' + esc(dd(x.dlc)) : ''}</div>`
+        + `<div style="font-size:13px;color:#555;margin-top:4px">📝 ${esc(asked(x))}<br>➡️ ${esc(when(x))}</div></td>`
+        + `<td style="padding:10px 12px;border-bottom:1px solid #eee;vertical-align:top;text-align:right;white-space:nowrap"><span style="display:inline-block;background:${x.late > 0 ? '#c62828' : '#757575'};color:#fff;border-radius:12px;padding:3px 10px;font-size:13px;font-weight:700">${esc(lateTxt(x.late || 0))}</span></td></tr>`;
+      const sum = groups.map(g => `<td style="padding:8px 10px;background:${g.S.bg};border-radius:10px;text-align:center"><div style="font-size:24px;font-weight:900;color:${g.S.col}">${g.L.length}</div><div style="font-size:12px;color:#333">${esc(g.S.t)}</div></td>`).join('<td style="width:8px"></td>');
+      const html = `<!doctype html><html><body style="margin:0;padding:0;background:#f3f1ec;font-family:Arial,Helvetica,sans-serif;color:#222">`
+        + `<table width="100%" cellpadding="0" cellspacing="0" style="background:#f3f1ec;padding:16px 0"><tr><td align="center">`
+        + `<table width="100%" cellpadding="0" cellspacing="0" style="max-width:640px;background:#fff;border-radius:14px;overflow:hidden">`
+        + `<tr><td style="background:#b71c1c;padding:16px 22px;color:#fff"><div style="font-size:20px;font-weight:900">↩️ Retours PDP en retard : ${items.length}</div><div style="font-size:14px;opacity:.9;margin-top:2px">${esc(new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }))} · qui relancer et pourquoi</div></td></tr>`
+        + `<tr><td style="padding:16px 22px 4px"><table cellpadding="0" cellspacing="0" width="100%"><tr>${sum}</tr></table></td></tr>`
+        + groups.map(g => `<tr><td style="padding:16px 22px 0"><div style="border-left:6px solid ${g.S.col};background:${g.S.bg};padding:10px 12px;border-radius:6px">`
+          + `<div style="font-size:17px;font-weight:900;color:${g.S.col}">${g.S.ic} ${esc(g.S.t)} (${g.L.length})</div>`
+          + `<div style="font-size:15px;font-weight:700;color:#222;margin-top:2px">👉 ${esc(g.S.who(drv))}</div></div>`
+          + `<table width="100%" cellpadding="0" cellspacing="0">${g.L.map(card).join('')}</table></td></tr>`).join('')
+        + `<tr><td style="padding:18px 22px;font-size:12px;color:#888">Règle : récupéré à la distribution suivante du lieu, déposé à PDP le jour même, traité par la prépa le lendemain au plus tard. `
+        + `Détail et actions : appli Kelbongoo › Master › Récap › Retours PDP.<br>Appli Kelbongoo ${esc(typeof APP_VERSION !== 'undefined' ? APP_VERSION : '')}</td></tr>`
+        + `</table></td></tr></table></body></html>`;
+      // Texte (secours)
+      const text = `Retours PDP en retard : ${items.length}\n\n` + groups.map(g => `${g.S.ic} ${g.S.t.toUpperCase()} (${g.L.length})\n👉 ${g.S.who(drv)}\n`
+        + g.L.map(x => `  • ${x.site} — ${x.produit}${qtyTxt(x)}${x.client ? ' — ' + x.client : ''}\n      ${asked(x)} · ${when(x)} · ${lateTxt(x.late || 0)}`).join('\n')).join('\n\n')
+        + `\n\nDétail : appli Kelbongoo › Master › Récap › Retours PDP.`;
+      const subject = `↩️ Retours PDP en retard (${items.length}) · ` + groups.map(g => `${g.S.ic} ${g.L.length} ${g.k === 'recup' ? 'pas récupéré' + (g.L.length > 1 ? 's' : '') : g.k === 'depot' ? 'pas déposé' + (g.L.length > 1 ? 's' : '') : g.k === 'traite' ? 'pas traité' + (g.L.length > 1 ? 's' : '') : 'pas trouvé' + (g.L.length > 1 ? 's' : '')}`).join(' · ');
+      return { subject, html, text };
+    }
+    async function sendPdpAlert(items, drvHint) {
+      const drv = drvHint || kbPdpDriverName(items);
+      const { subject, html, text } = kbPdpAlertParts(items, drv);
+      // Envoi SERVEUR uniquement (MailApp via proxy) — `to` = chaîne « a@x, b@y » (un tableau JS échoue en silence).
+      return await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: PDP_ALERT_EMAILS.join(', '), subject, body: text, htmlBody: html });
     }
     const LOSS_REASONS = [
       { id:"casse_fournisseur", label:"Casse fournisseur" },
@@ -14053,7 +14131,7 @@
       }, []);
 
       const [alerting, setAlerting] = React.useState(false);
-      const overduePdp = computeOverduePdpReturns(pdpReturns);
+      const overduePdp = computeOverduePdpReturns(pdpReturns, followups); // V12.34 — + commandes non récupérées renvoyées à PDP
       const sendOverdueAlert = async () => {
         if (overduePdp.length === 0) { showToast('Aucun retour en retard'); return; }
         if (!confirm(`Envoyer l'alerte (${overduePdp.length} retour(s) non traité(s)) à ${PDP_ALERT_EMAILS.join(' + ')} ?`)) return;
@@ -14344,7 +14422,7 @@
               <div>⏰ <strong>{overduePdp.length} retour{overduePdp.length>1?'s':''} PDP non traité{overduePdp.length>1?'s':''}</strong> par les préparateurs (délai dépassé).</div>
               <div style={{fontSize:12,fontWeight:'normal'}}>
                 {overduePdp.map(o => ( // V12.20 — tous, avec où en est le retour
-                  <div key={o.id} style={{ marginBottom: 3 }}>• {o.site} — {o.produit} · signalé {formatDateShort(o.day)}{o.dlc ? ` · DLC ${formatDateShort(o.dlc)}` : ''}
+                  <div key={o.id} style={{ marginBottom: 3 }}>• {o.site} — {o.produit}{o.client ? ` — ${o.client}` : ''} · demandé {formatDateShort(o.day)}{o.askedBy ? ` par ${o.askedBy}` : ''}{o.dlc ? ` · DLC ${formatDateShort(o.dlc)}` : ''}{o.late > 0 ? ` · ${o.late} j de retard` : ''}
                     <span style={{ display: 'block', marginLeft: 12, fontWeight: 700, color: o.depositedAt ? '#1565c0' : o.recoveredAt ? '#e65100' : '#b71c1c' }}>{kbPdpWhere(o)}</span></div>
                 ))}
               </div>
