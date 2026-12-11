@@ -38,7 +38,8 @@
     import {
       getFirestore, collection, doc, setDoc, getDoc, getDocs,
       onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
-      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate,
+      getDocsFromCache, documentId
     } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
     import {
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
@@ -49,6 +50,7 @@
       initializeApp, getFirestore, collection, doc, setDoc, getDoc, getDocs,
       onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
       initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate,
+      getDocsFromCache, documentId,
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
       GoogleAuthProvider, signInWithPopup, signOut,
       getFunctions, httpsCallable
@@ -828,7 +830,31 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.37';
+    const APP_VERSION = 'V12.39';
+    // V12.39 — (11/12/2026) CLIENT RENOMMÉ ENTRE DEUX CHARGEMENTS (DOM 12/12, Ronan Chartrain : « (client inconnu) » à 7h, cartons 1-2,
+    //   vrai nom à 10h05 → l'appli l'a pris pour un autre client, cartons 26-27, commande refaite) : au chargement, même n° de
+    //   commande + nom différent → cartons/casiers (cs|), produits posés (st|, pc|), poids (pd|), remises (rc|), réservations (cn|)
+    //   passent au nouveau nom (kbClientRenames / kbPrepRenameClients) ; rien n'est écrasé ; pas de renommage si l'ancien nom
+    //   est encore porté par une autre commande. Inconnu = « (client inconnu ·xxxx) ». Alerte « N COMMANDE(S) SANS NOM » au chargement.
+    //   (Refaite ici sur la V12.38 : la V12.39 d'une autre session, sur la V12.37, n'est pas publiée.)
+    // V12.38 — (11/12/2026) RETOURS PDP : SEUL LE CHAUFFEUR MARQUE « RÉCUPÉRÉ » (un préparateur, Norman, cochait via Prépa › Retours PDP ›
+    //   « 🚚 À récupérer aux boutiques »). Pour la prépa cette liste est en lecture seule (toast « seul le chauffeur… ») ;
+    //   chauffeur (écran Rungis / rôle pdp) et master (correction) inchangés.
+    //   + CAGETTES : comptage À L'AVEUGLE pour le chauffeur (ni « Prévu : N », ni contenu, ni « J'en vois bien N », compteur à 0,
+    //     confirmation « tu as compté N ») ; écart → même mail rr@ qu'avant (KbPdpCrateShortMailer), l'entrepôt vérifie.
+    //   + PRÉPA › Retours PDP : chaque cagette numérotée est FERMÉE (🔒) tant que le préparateur n'a pas compté les articles vus
+    //     (à l'aveugle) → pdp_treatments/_crateprep_<crateId> { count, expected, by, at } ; ensuite le détail s'ouvre pour ranger.
+    //     En-tête : prévu / chauffeur / prépa (+ écart). Master : tout ouvert. Listes master (à traiter, pas encore arrivés) :
+    //     badge 📦 code de cagette, triées par lieu puis n°.
+    //   + FACTURE (audit Firestore 11/12) : ca_history (46 Mo, lu EN ENTIER à chaque Master › Aujourd'hui / CA / chargement)
+    //     → kbCaHistAll : seulement la dernière année (+ 1 semaine), mémoire 10 min ; import d'historique → app_config/ca_hist_rev.
+    //     consumers_cache (5 Mo écouté par chaque poste) → relu du cache, retéléchargé seulement si consumers_meta change.
+    //     Cache Firestore local porté à 250 Mo (40 Mo par défaut).
+    //     + (demande Henry : un nouvel appareil ne doit pas tout retélécharger) Master › Aujourd'hui ne lit plus ca_history :
+    //       résumé v4_cache/calight_<année> (kbCaLightDocs) ; bilan de la semaine chargé au clic ; rang client tout prêt
+    //       v4_cache/carank mis à jour au jour le jour (kbRankAttach). ca_history (détail) lu seulement par Master › CA / bilan complet.
+    //   + RAJOUT F&L RUNGIS auto (clôture prépa) : plus envoyé quand il n'y a pas de prépa le jour de la distribution
+    //     (ex. distribution du samedi : pas de distribution le dimanche → pas de prépa samedi) — kbPrepOnDistribDay.
     // V12.37 — (11/12/2026) 📦 CODE DE CAGETTE RETOUR PDP VISIBLE DANS LE SUIVI (demande Henry : « je le vois nulle part ») :
     //   • Master › Récap : 🔎 « Retrouver une cagette retour PDP » (lieu + n° ou code complet) → contenu, qui/quand, où en est
     //     chaque produit (boutique / chauffeur / PDP / traité). • Retours en retard (Récap + mail) : badge 📦 code de la cagette.
@@ -2581,17 +2607,135 @@
       const k = kbClientKey(o);
       return (o.removed || []).filter(r => r._lmKo && !(arrivedLines || []).some(l => kbLmMatch(l, r) && (!l._alloc || (Number(l._alloc[k]) || 0) > 0)));
     }
-    // V12.19 — rang client depuis ca_history (siteDetailJ.cl[consumerId] = [centimes, nb commandes, manquants]) sur 12 mois
+    // V12.39 — CLIENT RENOMMÉ ENTRE DEUX CHARGEMENTS (DOM 12/12 : Ronan Chartrain « (client inconnu) » à 7h, son vrai nom à 10h05
+    //   → la prépa, rangée par lieu + nom, l'a pris pour un autre client : cartons 1-2 abandonnés, commande refaite en 26-27).
+    //   Même n° de commande qu'au chargement précédent mais nom différent → la prépa suit le nouveau nom.
+    function kbClientRenames(prevOrders, newOrders) {
+      const idsOf = (o) => (o && (o._subOrderIds || [o.orderId])) || [];
+      const prevBy = {};
+      (prevOrders || []).forEach(o => idsOf(o).forEach(id => { if (id) prevBy[String(id)] = o; }));
+      const stillUsed = new Set((newOrders || []).map(o => String(o.site || '').toUpperCase() + '||' + (o.name || '(client)')));
+      const out = {};
+      (newOrders || []).forEach(o => {
+        const site = String(o.site || '').toUpperCase(), nn = o.name || '(client)';
+        idsOf(o).forEach(id => {
+          const p = prevBy[String(id)]; if (!p) return;
+          const on = p.name || '(client)', ps = String(p.site || '').toUpperCase();
+          if (ps !== site || on === nn) return;
+          const oldK = site + '||' + on, newK = site + '||' + nn;
+          if (stillUsed.has(oldK)) return; // l'ancien nom est encore porté par une autre commande : on ne touche à rien
+          out[oldK] = newK;
+        });
+      });
+      return out; // { 'DOM||(client inconnu)': 'DOM||Ronan Chartrain' }
+    }
+    async function kbPrepRenameClients(dayKey, renames) {
+      const olds = Object.keys(renames || {}); if (!olds.length) return [];
+      const col = `day_${dayKey}_prep`;
+      const docs = await storage.getAll(col).catch(() => []);
+      const byId = {}; (docs || []).forEach(d => { byId[String(d.id)] = d; });
+      const clean = (d) => { const x = { ...d }; delete x.id; delete x._ts; return x; };
+      const done = [];
+      for (const oldK of olds) {
+        const newK = renames[oldK], [site, oldName] = oldK.split('||'), newName = newK.split('||').slice(1).join('||');
+        let moved = 0, cartons = [];
+        for (const d of (docs || [])) {
+          const id = String(d.id || ''), m = id.match(/^(st|pc|pd|rc|cs)\|(.*)$/); if (!m) continue;
+          let k = m[2]; try { k = decodeURIComponent(k); } catch (_) {}
+          let nk = null;
+          if (m[1] === 'cs') { if (k === oldK) nk = newK; }
+          else if (k.startsWith(oldK + '||')) nk = newK + k.slice(oldK.length);
+          if (!nk) continue;
+          const nid = m[1] + '|' + encodeURIComponent(nk), cur = byId[nid];
+          if (m[1] === 'cs') {
+            const oldN = (d.nums || []).map(String), curN = cur ? (cur.nums || []).map(String) : [];
+            const nums = [...oldN, ...curN.filter(v => !oldN.includes(v))]; // cartons déjà remplis en premier
+            cartons = nums;
+            await storage.setDoc(col, nid, { ...(cur ? clean(cur) : {}), ...clean(d), nums, renamedFrom: oldName }, { replace: true });
+          } else if (!cur) {
+            await storage.setDoc(col, nid, { ...clean(d), renamedFrom: oldName }, { replace: true });
+          } // sinon : le nouveau nom a déjà une valeur → on la garde
+          await storage.deleteDoc(col, id).catch(() => {});
+          moved++;
+        }
+        // réservations de n° (V12.36) au nom de l'ancien client
+        for (const d of (docs || [])) {
+          const id = String(d.id || ''); if (!id.startsWith('cn|')) continue;
+          if (String(d.site || '').toUpperCase() === site && String(d.client || '') === oldName) await storage.setDoc(col, id, { client: newName, renamedFrom: oldName });
+        }
+        if (moved) done.push({ from: oldName, to: newName, site, cartons });
+      }
+      return done;
+    }
+    // V12.38 — FACTURE : ca_history (46 Mo de détail) n'est plus lu pour les écrans courants.
+    //   ① RÉSUMÉ par jour (CA, nb commandes, CA par lieu) dans v4_cache/calight_<année> (≈ 200 Ko / an) : écrit en même temps
+    //     que ca_history ; lu par les tuiles de Master › Aujourd'hui (nouvel appareil compris : quelques centaines de Ko).
+    //     1re fois : construit une seule fois depuis ca_history par un poste master (v4_cache/calight_meta.built).
+    //   ② RANG CLIENT (12 mois) tout prêt dans v4_cache/carank : mis à jour chaque jour (on ajoute les jours nouveaux,
+    //     on retire ceux qui sortent des 12 mois) ; reconstruit seulement après un import d'historique ou tous les 7 jours.
+    function kbCaLightOf(d) {
+      const cbs = {}; Object.entries((d && d.caBySite) || {}).forEach(([k, v]) => { cbs[k] = { reel_cents: Number(v && v.reel_cents) || 0, manquant_cents: Number(v && v.manquant_cents) || 0, remise_cents: Number(v && v.remise_cents) || 0, orders: Number(v && v.orders) || 0 }; });
+      return { t: (d && d.totals) || totalsFromCaBySite(cbs), n: Number(d && d.ordersCount) || 0, s: cbs, w: d && d.dow != null ? d.dow : null };
+    }
+    async function kbCaLightPut(dk, doc) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dk || ''))) return;
+      try { await storage.setDoc('v4_cache', 'calight_' + dk.slice(0, 4), { days: { [dk]: JSON.stringify(kbCaLightOf(doc)) } }); } catch (e) { console.warn('calight', e); }
+    }
+    async function kbCaLightPutMany(map) { // { dk: doc } → un seul écrit par année
+      const byY = {}; Object.entries(map || {}).forEach(([dk, d]) => { if (/^\d{4}-\d{2}-\d{2}$/.test(dk)) (byY[dk.slice(0, 4)] = byY[dk.slice(0, 4)] || {})[dk] = JSON.stringify(kbCaLightOf(d)); }); // texte : peu d'index Firestore
+      for (const [y, days] of Object.entries(byY)) { try { await storage.setDoc('v4_cache', 'calight_' + y, { days }); } catch (e) { console.warn('calight', e); } }
+      return Object.keys(byY);
+    }
+    let __kbCaLightMemo = null;
+    function kbCaLightDocs() {
+      if (__kbCaLightMemo && Date.now() - __kbCaLightMemo.t < 5 * 60 * 1000) return __kbCaLightMemo.p;
+      const p = (async () => {
+        let meta = null; try { meta = await storage.getDoc('v4_cache', 'calight_meta'); } catch (_) {}
+        if (!meta || !meta.built) {
+          // construction unique (lit ca_history une fois) — postes master seulement ; sinon on lit le détail comme avant
+          if (!kbIsSecure()) return kbCaHistAll();
+          const all = await kbCaHistAll(); const map = {}; (all || []).forEach(d => { const dk = String(d.date || d.id || ''); map[dk] = d; });
+          const years = await kbCaLightPutMany(map);
+          try { await storage.setDoc('v4_cache', 'calight_meta', { built: true, years, at: new Date().toISOString() }); } catch (_) {}
+          return all;
+        }
+        const y0 = 2023, y1 = Number(todayKey().slice(0, 4)), out = [];
+        const docs = await Promise.all(Array.from({ length: y1 - y0 + 1 }, (_, i) => storage.getDoc('v4_cache', 'calight_' + (y0 + i)).catch(() => null)));
+        docs.forEach(d => Object.entries((d && d.days) || {}).forEach(([dk, x0]) => { let x = x0; if (typeof x === 'string') { try { x = JSON.parse(x); } catch (_) { x = null; } } if (x) out.push({ id: dk, date: dk, totals: x.t, ordersCount: x.n, caBySite: x.s || {}, dow: x.w }); }));
+        return out;
+      })();
+      __kbCaLightMemo = { t: Date.now(), p }; p.catch(() => { __kbCaLightMemo = null; });
+      return p;
+    }
     async function kbRankAttach(orders, dayKey) {
       try {
-        const from = addDays(dayKey, -365), to = addDays(dayKey, -1), acc = {};
-        const docs = await storage.getAll('ca_history');
-        for (const d of (docs || [])) {
-          const id = String(d.id || d.date || ''); if (!(id >= from && id <= to)) continue;
-          const sd = kbDocJ(d, 'siteDetailJ'); if (!sd) continue;
+        const from = addDays(dayKey, -365), to = addDays(dayKey, -1);
+        let rev = 'r0'; try { const m = await storage.getDoc('app_config', 'ca_hist_rev'); if (m && m.rev) rev = String(m.rev); } catch (_) {}
+        let R = null; try { R = await storage.getDoc('v4_cache', 'carank'); } catch (_) {}
+        let acc = null;
+        const addDoc = (a, d, sign) => { const sd = d && kbDocJ(d, 'siteDetailJ'); if (!sd) return;
           for (const v of Object.values(sd)) for (const [cid, x] of Object.entries((v && v.cl) || {})) {
-            const a = acc[cid] || (acc[cid] = [0, 0]); a[0] += Number(x && x[0]) || 0; a[1] += Number(x && x[1]) || 0;
+            const e = a[cid] || (a[cid] = [0, 0]); e[0] += sign * (Number(x && x[0]) || 0); e[1] += sign * (Number(x && x[1]) || 0);
+            if (e[0] <= 0.5 && e[1] <= 0) delete a[cid];
+          } };
+        const fresh = R && R.clJ && R.rev === rev && R.asOf && R.from && R.asOf <= to && R.from <= from && R.builtAt && (Date.now() - Date.parse(R.builtAt)) < 7 * 86400000
+          && (Date.parse(to) - Date.parse(R.asOf)) <= 31 * 86400000;
+        if (fresh) {
+          acc = JSON.parse(R.clJ);
+          if (R.asOf !== to || R.from !== from) {
+            const addK = [], remK = [];
+            for (let d = addDays(R.asOf, 1); d <= to; d = addDays(d, 1)) addK.push(d);
+            for (let d = R.from; d < from; d = addDays(d, 1)) remK.push(d);
+            const get = (dk) => storage.getDoc('ca_history', dk).catch(() => null);
+            const [A, Rm] = await Promise.all([Promise.all(addK.map(get)), Promise.all(remK.map(get))]);
+            A.forEach(d => addDoc(acc, d, 1)); Rm.forEach(d => addDoc(acc, d, -1));
+            try { await storage.setDoc('v4_cache', 'carank', { asOf: to, from, rev, clJ: JSON.stringify(acc), builtAt: R.builtAt, updatedAt: new Date().toISOString() }, { replace: true }); } catch (_) {}
           }
+        } else {
+          acc = {};
+          const docs = await kbCaHistAll();
+          for (const d of (docs || [])) { const id = String(d.id || d.date || ''); if (id >= from && id <= to) addDoc(acc, d, 1); }
+          try { await storage.setDoc('v4_cache', 'carank', { asOf: to, from, rev, clJ: JSON.stringify(acc), builtAt: new Date().toISOString(), updatedAt: new Date().toISOString() }, { replace: true }); } catch (_) {}
         }
         let n = 0; (orders || []).forEach(o => { const a = acc[String(o.consumerId || '')]; o.rk = a ? [Math.round(a[0]), a[1]] : [0, 0]; n++; });
         return n;
@@ -2621,7 +2765,7 @@
           let db = null;
           try {
             const F = window.__firebase;
-            if (F.initializeFirestore && F.persistentLocalCache) db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager() }) });
+            if (F.initializeFirestore && F.persistentLocalCache) db = F.initializeFirestore(app, { localCache: F.persistentLocalCache({ tabManager: F.persistentMultipleTabManager(), cacheSizeBytes: 250 * 1024 * 1024 }) /* V12.38 — 40 Mo par défaut : trop petit pour garder ca_history + clients */ });
           } catch (e) { console.warn('Cache Firestore indisponible, mode mémoire', e); }
           if (!db) db = getFirestore(app);
           const auth = getAuth(app);
@@ -2702,6 +2846,39 @@
     const kbIsDayOrders = (c) => /^day_.+_orders$/.test(c);
     const kbOrdersRead1 = (c, doc) => kbIsDayOrders(c) ? kbCleanDayOrders(doc) : doc;
     const kbOrdersRead = (c, arr) => kbIsDayOrders(c) ? (arr || []).map(kbCleanDayOrders) : arr;
+    // V12.38 — FACTURE : collections lourdes qui changent rarement (ca_history 46 Mo, consumers_cache 5 Mo).
+    //   On relit le CACHE LOCAL de l'appareil ; on ne retélécharge depuis le serveur que si leur « version » a changé
+    //   (ou si le cache est incomplet). Version + nb de docs gardés dans localStorage (kb_rev_<coll> / kb_revn_<coll>).
+    async function kbCachedColl(c, rev, minN) {
+      const F = (typeof fb !== 'undefined' && fb) ? fb : null;
+      if (!F || !F.getDocsFromCache) return storage.getAll(c);
+      let ls = '', lsN = 0; try { ls = localStorage.getItem('kb_rev_' + c) || ''; lsN = Number(localStorage.getItem('kb_revn_' + c)) || 0; } catch (_) {}
+      const col = F.collection(F.db, c);
+      if (rev && ls === rev) {
+        try { const sc = await F.getDocsFromCache(col); if (sc.docs.length && sc.docs.length >= Math.max(lsN, Number(minN) || 0)) return sc.docs.map(d => ({ id: d.id, ...d.data() })); } catch (_) {}
+      }
+      const sn = await F.getDocs(col);
+      const out = sn.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (rev) { try { localStorage.setItem('kb_rev_' + c, rev); localStorage.setItem('kb_revn_' + c, String(out.length)); } catch (_) {} }
+      return out;
+    }
+    // V12.38 — ca_history (détail, ≈ 65 Ko par jour) : on ne lit plus que la DERNIÈRE ANNÉE (+ 1 semaine pour comparer la
+    //   même semaine N-1) — demande Henry « un an suffit max ». Mémoire 10 min (plusieurs écrans dans la même session = 1 lecture).
+    let __kbCaMemo = null;
+    function kbCaHistAll() {
+      if (__kbCaMemo && Date.now() - __kbCaMemo.t < 10 * 60 * 1000) return __kbCaMemo.p;
+      const p = (async () => {
+        const F = (typeof fb !== 'undefined' && fb) ? fb : null;
+        const from = addDays(todayKey(), -372);
+        if (!F || !F.documentId) return ((await storage.getAll('ca_history')) || []).filter(d => String(d.id || d.date || '') >= from);
+        const sn = await F.getDocs(F.query(F.collection(F.db, 'ca_history'), F.where(F.documentId(), '>=', from)));
+        return sn.docs.map(d => ({ id: d.id, ...d.data() }));
+      })();
+      __kbCaMemo = { t: Date.now(), p };
+      p.catch(() => { __kbCaMemo = null; });
+      return p;
+    }
+    async function kbCaHistBump() { __kbCaMemo = null; try { await storage.setDoc('app_config', 'ca_hist_rev', { rev: Date.now().toString(36), at: new Date().toISOString() }); } catch (_) {} }
     const kbCleanDayOrders = (doc) => (doc && Array.isArray(doc.orders)) ? { ...doc, orders: kbDropSuperseded(doc.orders, KB_ACC_NORM).map(kbSolFixOrder) } : doc;
 
     // ============================================================
@@ -3822,7 +3999,9 @@
           newClient: _consLoaded && !!(cons && cons.firstOrder) && (() => {
             const _ts = kbOrderTs(o); const _od = _ts ? kbParisParts(_ts).ymd : null;
             return _od ? cons.firstOrder >= addDays(_od, -1) : false; })(),
-          name: cons ? cons.nom : (`${o.firstname||''} ${o.lastname||''}`.trim() || String(o.consumer_name||o.name||'').trim() || String(o.consumer_email||o.email||'').trim() || '(client inconnu)'),
+          // V12.39 — fiche client sans prénom/nom → nom de la commande, sinon e-mail ; inconnu = « (client inconnu ·xxxx) » (4 derniers
+          //   caractères du n° de commande) : deux inconnus ne sont plus fusionnés en un seul client (mêmes cartons, un seul Dromy)
+          name: (cons && String(cons.nom || '').trim()) ? cons.nom : (`${o.firstname||''} ${o.lastname||''}`.trim() || String(o.consumer_name||o.name||'').trim() || String((cons && cons.email) || o.consumer_email||o.email||'').trim() || `(client inconnu ·${String(oid(o._id)).slice(-4)})`),
           email: cons ? cons.email : String(o.consumer_email||o.email||'').trim().toLowerCase(),
           tel: cons ? cons.tel : String(o.tel||o.telephone||o.phone||'').replace(/\s+/g,''),
           // V9.59 — infos livraison à domicile (étiquettes + fichier Dromy). Best-effort sur l'export Mongo.
@@ -25885,7 +26064,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     }
     if (day === todayKey()) showToast('🥬 Prépa le jour même : pas de rajout F&L Rungis (il arriverait après la distribution)');else try {
       const rj = await kbAutoRajoutRungis(day, user);
-      if (rj.skipped) showToast('🥬 Rajout F&L Rungis : déjà envoyé pour ce jour');else if (rj.empty) showToast('🥬 Aucun rajout F&L à demander à Rungis' + (rj.todo ? ` (${rj.todo} produit(s) à rapprocher — Henry/Raimbaud prévenus)` : ''));else showToast(rj.ok ? `🥬 Rajout F&L envoyé à Rungis : ${rj.count} produit(s) · ${rj.colis} colis${rj.todo ? ` · ${rj.todo} à rapprocher (Master › F&L)` : ''}` : '⚠️ Rajout F&L Rungis non envoyé : ' + rj.error + ' — Master › Fruits & légumes');
+      if (rj.noPrep) showToast(`🥬 Pas de rajout F&L : pas de prépa le ${formatDateShort(day)} (personne pour l'ajouter)`);else if (rj.skipped) showToast('🥬 Rajout F&L Rungis : déjà envoyé pour ce jour');else if (rj.empty) showToast('🥬 Aucun rajout F&L à demander à Rungis' + (rj.todo ? ` (${rj.todo} produit(s) à rapprocher — Henry/Raimbaud prévenus)` : ''));else showToast(rj.ok ? `🥬 Rajout F&L envoyé à Rungis : ${rj.count} produit(s) · ${rj.colis} colis${rj.todo ? ` · ${rj.todo} à rapprocher (Master › F&L)` : ''}` : '⚠️ Rajout F&L Rungis non envoyé : ' + rj.error + ' — Master › Fruits & légumes');
     } catch (e) {
       showToast('⚠️ Rajout F&L Rungis non envoyé : ' + e.message + ' — Master › Fruits & légumes');
     }
@@ -31651,7 +31830,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
       React.useEffect(() => {
         let alive = true;
-        storage.getAll('ca_history').then(arr => { if (alive) setAll(arr || []); });
+        kbCaHistAll().then(arr => { if (alive) setAll(arr || []); }); // V12.38 — cache local
         return () => { alive = false; };
       }, []);
 
@@ -33048,6 +33227,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           dates.forEach(dk => { delete docsW[dk].source; delete docsW[dk].updatedAt; }); // aucune date de chargement ni provenance enregistrée
           let i = 0;
           for (const dk of dates) { i++; setBusy(`Écriture ${i}/${dates.length} · ${formatDateShort(dk)}`); await storage.setDoc('ca_history', dk, docsW[dk], { replace: true }); }
+          await kbCaLightPutMany(Object.fromEntries(dates.map(dk => [dk, docsW[dk]]))); // V12.38 — résumé
+          await kbCaHistBump(); // V12.38 — rang client recalculé
           setDone({ n: dates.length, a: dates[0], b: dates[dates.length - 1] });
           showToast(`✓ ${dates.length} distributions enregistrées — recharge la page pour voir le bilan à jour`);
         } catch (e) { showToast('Erreur : ' + (e.message || e)); } finally { setBusy(''); }
@@ -33174,7 +33355,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     function KbHomeStats({ goSub }) {
       const [docs, setDocs] = React.useState(null);
       const [open, setOpen] = React.useState('');
-      React.useEffect(() => { let alive = true; storage.getAll('ca_history').then(a => { if (alive) setDocs(a || []); }).catch(() => { if (alive) setDocs([]); }); return () => { alive = false; }; }, []);
+      // V12.38 — tuiles : RÉSUMÉ seulement (plus les 46 Mo de détail) ; le bilan de la semaine se charge au clic (Bilan complet)
+      React.useEffect(() => { let alive = true; kbCaLightDocs().then(a => { if (alive) setDocs(a || []); }).catch(() => { if (alive) setDocs([]); }); return () => { alive = false; }; }, []);
       const [cst, setCst] = React.useState(undefined); // V10.06 — stats du fichier consommateurs
       React.useEffect(() => { let alive = true; readCache('consumers_stats').then(c => { if (alive) setCst(c || null); }).catch(() => { if (alive) setCst(null); }); return () => { alive = false; }; }, []);
       const today = todayKey();
@@ -33205,7 +33387,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const more = () => { try { localStorage.setItem('kb_ca_view', 'bilan'); } catch (_) {} goSub('ca'); };
       return (
         <>
-        <KbWeekBilanCard docs={docs} onMore={more} />
+        <div className="card" style={{ padding: '12px 14px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10 }} onClick={more}>
+          <span style={{ fontSize: 28 }}>📊</span>
+          <span style={{ flex: 1 }}><b style={{ fontSize: 17 }}>Bilan de la semaine</b><span style={{ display: 'block', fontSize: 12, color: 'var(--ink-mute)' }}>clients, nouveaux, comparaisons N-1 — chargé à la demande</span></span>
+          <span style={{ fontSize: 20 }}>›</span>
+        </div>
         <div className="card" style={{ padding: '12px 14px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
             <div style={{ fontSize: 17, fontWeight: 700 }}>🆕 Nouveaux clients</div>
@@ -35926,7 +36112,22 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       // ── Chauffeur ──
       // V9.94 — écritures limitées par les règles (chauffeur : seulement ses propres « récupéré » / annulations)
       const denied = (e) => showToast(e && /permission/i.test(String(e.code || e.message)) ? '⛔ Non autorisé (récupéré par quelqu\'un d\'autre ?)' : 'Erreur : ' + ((e && e.message) || e));
+      // V12.38 — SEUL le chauffeur (ou le master pour corriger) marque « récupéré » : la prépa voit la liste en lecture seule
+      const canRecover = isDriver || isMaster;
+      const onlyDriver = () => showToast('⛔ Seul le chauffeur valide la récupération (depuis son écran Rungis).');
+      // V12.38 — PRÉPA : une cagette numérotée reste FERMÉE tant que le préparateur n'a pas compté ce qu'il voit dedans
+      //   (à l'aveugle : ni prévu, ni contenu, ni comptage chauffeur). Comptage → pdp_treatments/_crateprep_<crateId>. Master : tout ouvert.
+      const crPrep = (id) => (B && B.tm && B.tm['_crateprep_' + id]) || null;
+      const crOpen = (id) => isMaster || !!crPrep(id);
+      const openCrate = async (crate, n, expected) => {
+        if (!confirm(`${crate.label}\nTu as compté ${n} article${n > 1 ? 's' : ''} dans la cagette. C'est bien ça ?`)) return;
+        setBusy(true);
+        try {
+          await storage.setDoc('pdp_treatments', '_crateprep_' + crate.id, { id: '_crateprep_' + crate.id, crate: crate.id, crateLabel: crate.label || '', site: crate.site || '', count: Number(n) || 0, expected: Number(expected) || 0, by: session.name, at: now() });
+        } catch (e) { showToast('Erreur : ' + ((e && e.message) || e)); } finally { setBusy(false); }
+      };
       const toggleManual = async (r) => {
+        if (!canRecover) { onlyDriver(); return; }
         try {
           if (r.status === 'recovered') { await storage.setDoc('pdp_returns', r.id, { status: 'pending', recoveredBy: '', recoveredAt: '' }); showToast('↩️ Annulé'); return; }
           await storage.setDoc('pdp_returns', r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now() });
@@ -35934,6 +36135,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         } catch (e) { denied(e); }
       };
       const toggleOrder = async (f) => {
+        if (!canRecover) { onlyDriver(); return; }
         try {
           const pid = String(f.orderId || f.id);
           const val = f.pdpRecoveredAt ? { pdpRecoveredAt: '', pdpRecoveredBy: '' } : { pdpRecoveredAt: now(), pdpRecoveredBy: session.name };
@@ -36048,7 +36250,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       };
 
       const Card = ({ color, onClick, children, done }) => (
-        <button onClick={onClick} disabled={busy} style={{ display: 'flex', alignItems: 'center', gap: 12, width: '100%', textAlign: 'left', padding: '14px 14px', border: '3px solid ' + (done ? '#2e7d32' : color), borderRadius: 16, background: done ? '#e8f5e9' : 'var(--bg-card)', cursor: 'pointer' }}>{children}</button>
+        <button onClick={onClick} disabled={busy} style={{ display: 'flex', alignItems: 'center', gap: 12, width: '100%', textAlign: 'left', padding: '14px 14px', border: '3px solid ' + (done ? '#2e7d32' : color), borderRadius: 16, background: done ? '#e8f5e9' : 'var(--bg-card)', cursor: canRecover ? 'pointer' : 'default', opacity: canRecover ? 1 : 0.85 }}>{children}</button>
       );
       const Check = ({ on }) => <span style={{ flex: '0 0 auto', width: 46, height: 46, borderRadius: 12, border: '3px solid ' + (on ? '#2e7d32' : 'var(--line)'), background: on ? '#2e7d32' : '#fff', color: '#fff', fontSize: 30, fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{on ? '✓' : ''}</span>;
 
@@ -36103,7 +36305,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           <div className="stack" style={{ marginTop: 10 }}>
             <button onClick={() => { setRecoverOpen(false); window.scrollTo({ top: 0 }); }} style={{ alignSelf: 'flex-start', minHeight: 56, fontSize: 19, fontWeight: 700, padding: '8px 18px', borderRadius: 14, border: '2px solid var(--line)', background: 'var(--bg-card)', cursor: 'pointer' }}>← Retours PDP</button>
             <h1 style={{ margin: 0, fontSize: 28 }}>🚚 À récupérer aux boutiques</h1>
-            <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>Touche une ligne quand c'est dans le camion. Pas trouvé ? Laisse décoché.</div>
+            <div style={{ fontSize: 15, color: canRecover ? 'var(--ink-soft)' : '#b71c1c', fontWeight: canRecover ? 400 : 800 }}>{canRecover ? "Touche une ligne quand c'est dans le camion. Pas trouvé ? Laisse décoché." : "👁️ Lecture seule : seul le chauffeur coche ce qu'il a mis dans le camion."}</div>
             {B.ready ? recoverView() : <p>Chargement…</p>}
           </div>
         );
@@ -36163,7 +36365,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       };
       const masterPanel = () => {
         if (!isMaster || !B.ready) return null;
-        const manAll = (B.manualAll || []).filter(r => r.status !== 'treated' || kbIsToday(r.treatedAt));
+        const manAll = (B.manualAll || []).filter(r => r.status !== 'treated' || kbIsToday(r.treatedAt))
+          .sort((a, b) => String(a.site || '').localeCompare(String(b.site || '')) || (Number(a.crateNo) || 999) - (Number(b.crateNo) || 999)); // V12.38 — par lieu puis n° de cagette
         const lines = [];
         (B.orders || []).forEach(f => (f.items || []).forEach((it, idx) => { const id = B.lineId(f, it, idx); const t = B.tm[id]; if (!t || kbIsToday(t.treatedAt)) lines.push({ f, it, idx, id, t }); }));
         const stLbl = (r) => r.status === 'treated' ? (r.destination === 'lost' ? ['❓ pas trouvé à PDP', '#b71c1c'] : ['✅ traité', '#2e7d32']) : r.status === 'deposited' ? ['🏭 déposé à PDP · à traiter', '#1565c0'] : r.status === 'verified' ? ['🔍 vérifié · dans le camion', '#00838f'] : r.status === 'notfound' ? ['❓ pas trouvé par le chauffeur', '#c62828'] : r.status === 'recovered' ? ['🚚 pris · à vérifier', '#1565c0'] : r.status === 'missing' ? ['❓ introuvable', '#c62828'] : ['📍 à récupérer en boutique', '#e65100'];
@@ -36182,6 +36385,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div key={r.id} style={{ background: '#fff', borderRadius: 12, padding: '10px 12px', border: '2px solid ' + sc }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{r.site}</span>
+                    {r.crateId ? <KbCrBadge label={r.crateLabel || kbCrateLabel(r.site, r.crateNo)} /> : null}
                     <b style={{ fontSize: 17 }}>{r.produit || r.productLabel}{(r.qty || 1) > 1 ? ' ×' + r.qty : ''}</b>
                     <span style={{ fontSize: 13, fontWeight: 700, color: sc }}>{sl}{r.status === 'treated' && KB_DEST_UI[r.destination] ? ' → ' + KB_DEST_UI[r.destination].label : ''}</span>
                   </div>
@@ -36204,6 +36408,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div key={L.id} style={{ background: '#fff', borderRadius: 12, padding: '10px 12px', border: '2px solid ' + (L.t ? '#2e7d32' : L.f.pdpRecoveredAt ? '#1565c0' : '#e65100') }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                     <span style={{ background: kbSiteColor(L.f.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{L.f.site}</span>
+                    {kbOrderCrate(L.f) ? <KbCrBadge label={kbOrderCrate(L.f).label || kbCrateLabel(L.f.site, kbOrderCrate(L.f).no)} /> : null}
                     <b style={{ fontSize: 17 }}>{L.it.produit}{(L.it.qty || 1) > 1 ? ' ×' + L.it.qty : ''}</b>
                     <span style={{ fontSize: 13, fontWeight: 700 }}>{L.t ? '✅ traité → ' + (KB_DEST_UI[L.t.destination] ? KB_DEST_UI[L.t.destination].label : L.t.destination) : L.f.pdpRecoveredAt ? '📦 récupéré' : '🚚 à récupérer'}</span>
                   </div>
@@ -36239,6 +36444,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <div key={r.id} style={{ background: '#fff', borderRadius: 12, padding: '8px 12px', border: '2px solid #ffcc80' }}>
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{r.site}</span>
+                        {r.crateId ? <KbCrBadge label={r.crateLabel || kbCrateLabel(r.site, r.crateNo)} /> : null}
                         <b style={{ fontSize: 16 }}>{r.kind === 'rolls' ? '🛒 ' + kbContTxt(r) : (r.produit || r.productLabel) + ((r.qty || 1) > 1 ? ' ×' + r.qty : '')}</b>
                         {r.status === 'notfound' && <span style={{ fontSize: 13, fontWeight: 700, color: '#b71c1c' }}>❓ pas trouvé par le chauffeur</span>}
                       </div>
@@ -36248,6 +36454,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <div key={f.id || f.orderId} style={{ background: '#fff', borderRadius: 12, padding: '8px 12px', border: '2px solid #ffcc80' }}>
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         <span style={{ background: kbSiteColor(f.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{f.site}</span>
+                        {kbOrderCrate(f) ? <KbCrBadge label={kbOrderCrate(f).label || kbCrateLabel(f.site, kbOrderCrate(f).no)} /> : null}
                         <b style={{ fontSize: 16 }}>📦 Commande non récupérée · {f.consumer_name || '(client)'} · {(f.items || []).length} produit(s)</b>
                       </div>
                       <KbPdpTrace {...kbTraceF(f)} />
@@ -36269,8 +36476,9 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             const sorted = [...B.treatManual].sort((a, b) => String(a.site || '').localeCompare(String(b.site || '')) || (Number(a.crateNo) || 999) - (Number(b.crateNo) || 999) || String(a.crateId || '').localeCompare(String(b.crateId || '')));
             return sorted.map((r, k) => (
             <React.Fragment key={r.id}>
-            {r.crateId && (k === 0 || sorted[k - 1].crateId !== r.crateId) && <KbCrateHead crate={{ id: r.crateId, label: r.crateLabel || kbCrateLabel(r.site, r.crateNo), site: r.site }} items={sorted.filter(x => x.crateId === r.crateId).map(x => ({ produit: x.produit || x.productLabel, qty: kbRetUnits(x) }))} photos={photosAll} />}
-            <div style={{ border: '3px solid #1565c0', borderRadius: 16, padding: 14, background: 'var(--bg-card)', ...(r.crateId ? { marginLeft: 10 } : {}) }}>
+            {r.crateId && (k === 0 || sorted[k - 1].crateId !== r.crateId) && <KbCrateHead crate={{ id: r.crateId, label: r.crateLabel || kbCrateLabel(r.site, r.crateNo), site: r.site }} items={sorted.filter(x => x.crateId === r.crateId).map(x => ({ produit: x.produit || x.productLabel, qty: kbRetUnits(x) }))} photos={photosAll}
+              blind={!crOpen(r.crateId)} prep={crPrep(r.crateId)} busy={busy} onOpen={(n, exp) => openCrate({ id: r.crateId, label: r.crateLabel || kbCrateLabel(r.site, r.crateNo), site: r.site }, n, exp)} />}
+            {(!r.crateId || crOpen(r.crateId)) && <div style={{ border: '3px solid #1565c0', borderRadius: 16, padding: 14, background: 'var(--bg-card)', ...(r.crateId ? { marginLeft: 10 } : {}) }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                 <div style={{ fontSize: 23, fontWeight: 700 }}>{r.produit || r.productLabel}{(r.qty || 1) > 1 ? <span style={{ color: '#c62828' }}> ×{r.qty}</span> : ''}</div>
                 <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '3px 10px', fontWeight: 700, height: 'fit-content' }}>{r.site}</span>
@@ -36287,13 +36495,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 ? <button disabled={busy} onClick={() => treatRolls(r)} style={{ width: '100%', minHeight: 64, marginTop: 10, fontSize: 20, fontWeight: 800, borderRadius: 14, border: 'none', background: '#6d4c41', color: '#fff' }}>✓ Reçus à PDP ({kbContLabel(kbContOf(r))})</button>
                 : <DestButtons dlc={r.dlc} onPick={(d) => treatManual(r, d)} />}
               <LostBtn on={() => lostManual(r)} />
-            </div>
+            </div>}
             </React.Fragment>
           )); })()}
           {B.treatLines.map((L, k) => (
             <React.Fragment key={L.id}>
-            {kbOrderCrate(L.f) && (k === 0 || B.treatLines[k - 1].f !== L.f) && <KbCrateHead crate={{ ...kbOrderCrate(L.f), site: L.f.site }} client={L.f.consumer_name} distribDate={L.f.distribDate || L.f.day} items={(L.f.items || []).map(it => ({ produit: it.produit, qty: Math.max(1, Number(it.qty) || 1) }))} photos={photosAll} />}
-            <div style={{ border: '3px solid #1565c0', borderRadius: 16, padding: 14, background: 'var(--bg-card)', ...(kbOrderCrate(L.f) ? { marginLeft: 10 } : {}) }}>
+            {kbOrderCrate(L.f) && (k === 0 || B.treatLines[k - 1].f !== L.f) && <KbCrateHead crate={{ ...kbOrderCrate(L.f), site: L.f.site }} client={L.f.consumer_name} distribDate={L.f.distribDate || L.f.day} items={(L.f.items || []).map(it => ({ produit: it.produit, qty: Math.max(1, Number(it.qty) || 1) }))} photos={photosAll}
+              blind={!crOpen(kbOrderCrate(L.f).id)} prep={crPrep(kbOrderCrate(L.f).id)} busy={busy} onOpen={(n, exp) => openCrate({ ...kbOrderCrate(L.f), label: kbOrderCrate(L.f).label || kbCrateLabel(L.f.site, kbOrderCrate(L.f).no), site: L.f.site }, n, exp)} />}
+            {(!kbOrderCrate(L.f) || crOpen(kbOrderCrate(L.f).id)) && <div style={{ border: '3px solid #1565c0', borderRadius: 16, padding: 14, background: 'var(--bg-card)', ...(kbOrderCrate(L.f) ? { marginLeft: 10 } : {}) }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                 <div style={{ fontSize: 23, fontWeight: 700 }}>{L.it.produit}{(L.it.qty || 1) > 1 ? <span style={{ color: '#c62828' }}> ×{L.it.qty}</span> : ''}</div>
                 <span style={{ background: kbSiteColor(L.f.site), color: '#fff', borderRadius: 8, padding: '3px 10px', fontWeight: 700, height: 'fit-content' }}>{L.f.site}</span>
@@ -36303,7 +36512,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               {L.idx === 0 || !B.treatLines.some(x => x.f === L.f && x.idx < L.idx) ? <KbPdpTrace {...kbTraceF(L.f)} /> : null}
               <DestButtons dlc={L.it.dlc} onPick={(d) => treatLine(L, d)} />
               <LostBtn on={() => lostLine(L)} />
-            </div>
+            </div>}
             </React.Fragment>
           ))}
           {B.treatedToday.length > 0 && (
@@ -36321,7 +36530,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <span style={{ fontSize: 46, lineHeight: 1 }}>🚚</span>
             <span style={{ flex: 1, minWidth: 0 }}>
               <span style={{ display: 'block', fontSize: 25, fontWeight: 700 }}>À récupérer aux boutiques</span>
-              <span style={{ display: 'block', fontSize: 16, fontWeight: 600, color: 'var(--ink-soft)' }}>{B.ready ? (B.toRecover ? 'Touche pour voir la liste par boutique' : '👍 Rien à récupérer') : 'Chargement…'}</span>
+              <span style={{ display: 'block', fontSize: 16, fontWeight: 600, color: 'var(--ink-soft)' }}>{B.ready ? (B.toRecover ? (canRecover ? 'Touche pour voir la liste par boutique' : 'Voir la liste (le chauffeur coche, pas la prépa)') : '👍 Rien à récupérer') : 'Chargement…'}</span>
             </span>
             <span style={{ fontSize: 40, fontWeight: 700, color: B.toRecover ? '#e65100' : '#2e7d32' }}>{B.ready ? B.toRecover : '…'}</span>
             <span style={{ fontSize: 34, color: 'var(--ink-mute)' }}>›</span>
@@ -37720,7 +37929,16 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     //   manquants du jour (+ 🟣 dispatch dernière minute) → rapprochement SÛR au Sheet FL (nom exact ou rapprochement mémorisé)
     //   → mail Rungis + journal DEMANDES RAJOUT FL (proxy mail_fl_rupture). Les rapprochements incertains ne partent pas :
     //   mail à hg@ + rr@ pour les valider dans Master › F&L (↻ Renvoyer). Un 2e passage le même jour ne renvoie pas.
+    // V12.38 — y a-t-il une prépa LE JOUR de la distribution `day` (= prépa de la distribution du lendemain) ?
+    //   Le rajout F&L est livré ce matin-là avec la commande de cette prépa : sans prépa (ex. samedi, pas de distribution
+    //   le dimanche ; ou lendemain préparé « le jour même »), personne pour l'ajouter → on ne demande rien.
+    async function kbPrepOnDistribDay(day) {
+      const nxt = addDays(day, 1);
+      try { await kbSameDayLoad(); } catch (_) {}
+      return isDistribDay(nxt) && !kbIsSameDay(nxt);
+    }
     async function kbAutoRajoutRungis(day, by) {
+      if (!(await kbPrepOnDistribDay(day))) return { ok: true, noPrep: true };
       const prev = await storage.getDoc('fl_rupture_sent', day).catch(() => null);
       if (prev && prev.sentAt) return { ok: true, skipped: true };
       const [rawM, prepArr, od, flRes, aliases] = await Promise.all([
@@ -41911,6 +42129,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const takeCrate = async (s, c) => {
         const n = cnt[c.id], img = ''; // V12.33 — plus de photo : le comptage suffit (doc pdp_photos sans image, gardé pour le mail « moins que prévu »)
         if (n == null) return;
+        if (drv && !confirm(`${c.label}\nTu as compté ${n} article${n > 1 ? 's' : ''} dans la cagette. C'est bien ça ?`)) return; // V12.38 — comptage à l'aveugle
         if (!c.ready && !confirm(`${c.label} n'a pas encore été fermée par la boutique.\nLa prendre quand même ?`)) return;
         setBusy(true);
         try {
@@ -41930,6 +42149,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           }
           setCnt(o => { const k = { ...o }; delete k[c.id]; return k; }); setPic(o => { const k = { ...o }; delete k[c.id]; return k; });
           if (!countOk) showToast('⚠️ Cagette prise, mais comptage non enregistré (règles V11.68 à publier) — préviens Henry');
+          else if (drv) muCelebrate(Number(n) || 1, 'article(s) dans le camion'); // V12.38 — rien ne dit au chauffeur si c'est « juste »
           else if (Number(n) < c.expected) showToast(`✓ ${c.label} prise · ${n}/${c.expected} → Raimbaud est prévenu, l'entrepôt vérifiera le détail`);
           else muCelebrate(Number(n) || c.expected, 'article(s) dans le camion');
         } catch (e) { denied(e); } finally { setBusy(false); }
@@ -42122,17 +42342,18 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                       <div style={{ fontSize: 24, fontWeight: 900, lineHeight: 1.15 }}>📦 {c.label}</div>
                       {c.client && <div style={{ fontSize: 18, fontWeight: 800, color: '#1565c0' }}>👤 {c.client} · distrib du {formatDateShort(c.distribDate)}</div>}
                       {!c.ready && <div style={{ fontSize: 15, fontWeight: 800, color: '#757575' }}>🔓 Pas encore fermée par la boutique</div>}
-                      <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>Prévu : <span style={{ fontSize: 28, color: '#e65100' }}>{c.expected}</span> article{c.expected > 1 ? 's' : ''}</div>
-                      <details style={{ fontSize: 15, marginTop: 2 }}><summary style={{ cursor: 'pointer', color: 'var(--ink-soft)' }}>Voir le contenu</summary>
-                        {c.xs.flatMap(itemsOf).map(i => <div key={i.key}>• {i.label}{i.qty > 1 ? ' ×' + i.qty : ''}</div>)}</details>
-                      <div style={{ fontSize: 17, fontWeight: 800, marginTop: 8 }}>Combien d'articles tu vois ?</div>
+                      {/* V12.38 — comptage À L'AVEUGLE : le chauffeur ne voit ni le nombre prévu ni le contenu (le master oui) */}
+                      {!drv && <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }}>Prévu : <span style={{ fontSize: 28, color: '#e65100' }}>{c.expected}</span> article{c.expected > 1 ? 's' : ''} <span style={{ fontSize: 13, color: '#757575' }}>(caché au chauffeur)</span></div>}
+                      {!drv && <details style={{ fontSize: 15, marginTop: 2 }}><summary style={{ cursor: 'pointer', color: 'var(--ink-soft)' }}>Voir le contenu</summary>
+                        {c.xs.flatMap(itemsOf).map(i => <div key={i.key}>• {i.label}{i.qty > 1 ? ' ×' + i.qty : ''}</div>)}</details>}
+                      <div style={{ fontSize: 17, fontWeight: 800, marginTop: 8 }}>Compte les articles dans la cagette : combien tu en vois ?</div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-                        <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: Math.max(0, (o[c.id] == null ? c.expected : o[c.id]) - 1) }))} style={{ width: 60, height: 60, borderRadius: 12, fontSize: 30, fontWeight: 800, border: '2px solid #c62828', background: '#fff' }}>−</button>
-                        <b style={{ flex: 1, textAlign: 'center', fontSize: 36, color: n == null ? '#bdbdbd' : n < c.expected ? '#c62828' : '#2e7d32' }}>{n == null ? '?' : n}</b>
-                        <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: (o[c.id] == null ? c.expected - 1 : o[c.id]) + 1 }))} style={{ width: 60, height: 60, borderRadius: 12, fontSize: 30, fontWeight: 800, border: '2px solid #2e7d32', background: '#fff' }}>+</button>
+                        <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: Math.max(0, (o[c.id] == null ? 0 : o[c.id]) - 1) }))} style={{ width: 60, height: 60, borderRadius: 12, fontSize: 30, fontWeight: 800, border: '2px solid #c62828', background: '#fff' }}>−</button>
+                        <b style={{ flex: 1, textAlign: 'center', fontSize: 36, color: n == null ? '#bdbdbd' : '#1565c0' }}>{n == null ? '?' : n}</b>
+                        <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: (o[c.id] == null ? 0 : o[c.id]) + 1 }))} style={{ width: 60, height: 60, borderRadius: 12, fontSize: 30, fontWeight: 800, border: '2px solid #2e7d32', background: '#fff' }}>+</button>
                       </div>
-                      {n == null && <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: c.expected }))} style={{ width: '100%', minHeight: 50, marginTop: 6, borderRadius: 12, border: '2px solid #2e7d32', background: '#e8f5e9', color: '#1b5e20', fontSize: 17, fontWeight: 800 }}>✓ J'en vois bien {c.expected}</button>}
-                      {n != null && n < c.expected && <div style={{ fontSize: 15, fontWeight: 800, color: '#c62828', marginTop: 4 }}>Il en manque {c.expected - n} → Raimbaud sera prévenu, l'entrepôt vérifie le détail.</div>}
+                      {n == null && !drv && <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: c.expected }))} style={{ width: '100%', minHeight: 50, marginTop: 6, borderRadius: 12, border: '2px solid #2e7d32', background: '#e8f5e9', color: '#1b5e20', fontSize: 17, fontWeight: 800 }}>✓ J'en vois bien {c.expected}</button>}
+                      {!drv && n != null && n < c.expected && <div style={{ fontSize: 15, fontWeight: 800, color: '#c62828', marginTop: 4 }}>Il en manque {c.expected - n} → Raimbaud sera prévenu, l'entrepôt vérifie le détail.</div>}
                       {/* V12.33 — photo de la cagette retirée (facture Firestore) */}
                       <button disabled={busy || !can} onClick={() => takeCrate(s, c)} style={{ width: '100%', minHeight: 64, marginTop: 8, borderRadius: 14, border: 'none', background: can ? '#2e7d32' : '#bdbdbd', color: '#fff', fontSize: 20, fontWeight: 900, cursor: can ? 'pointer' : 'default' }}>{busy ? '⏳…' : can ? `✓ Cagette prise (${n} article${n > 1 ? 's' : ''})` : n == null ? 'Compte les articles' : '📷 Prends la photo'}</button>
                     </div>); })}
@@ -43485,6 +43706,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             await storage.setDoc('ca_history', dk, docs[dk], { replace: true });
             caTot += docs[dk].totals.reel;
           }
+          await kbCaLightPutMany(docs); // V12.38 — résumé
+          await kbCaHistBump(); // V12.38
           setHistResult({ dates: dates.length, first: dates[0], last: dates[dates.length-1], caTot });
           setHistProgress('');
           showToast(`✓ ${dates.length} distributions enregistrées`);
@@ -43541,6 +43764,16 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             const sans = dom.filter(o => !kbSlotParse(o.slot));
             if (dom.length && sans.length === dom.length && !window.confirm(`⚠️ CRÉNEAUX DOM ABSENTS\n\n${dom.length} commande(s) à domicile, AUCUNE avec son créneau.\nL'export vient sans doute de la vue orders-since-2023 : il faut exporter depuis la vue « orders-since-2026 » (Compass › kelbongoo-prod).\n\nOK = charger quand même (créneaux = plage du jour)\nAnnuler = refaire l'export`)) { showToast('Chargement annulé : refais l\'export depuis orders-since-2026'); setBusy(false); return; }
             if (dom.length && sans.length && sans.length < dom.length) showToast(`⚠️ ${sans.length}/${dom.length} client(s) DOM sans créneau dans le fichier → plage du jour (corrigeable : Master › DOM)`);
+          }
+          // V12.39 — commandes SANS NOM (client absent du fichier Clients) : on prévient avant de charger
+          {
+            const sansNom = (res.orders || []).filter(o => /^\(client inconnu/.test(String(o.name || '')));
+            if (sansNom.length) {
+              const nDom = sansNom.filter(o => String(o.site || '').toUpperCase() === 'DOM').length;
+              if (!window.confirm(`⚠️ ${sansNom.length} COMMANDE(S) SANS NOM${nDom ? ` (dont ${nDom} LIVRAISON À DOMICILE)` : ''}\n\n${sansNom.slice(0, 12).map(o => `• ${o.site} · ${o.name} · ${o.email || 'sans e-mail'}`).join('\n')}${sansNom.length > 12 ? '\n…' : ''}\n\nCes clients ne sont pas dans le fichier Clients (nouveau compte ?). Conseil : recharge d'abord le fichier Clients, puis les commandes.\n\nOK = charger quand même · Annuler = ne rien charger`)) {
+                showToast('Chargement annulé'); setBusy(false); return;
+              }
+            }
           }
           // V9.55 — UUID PayZen → coffre master (payzen_private), jamais dans day_X_orders
           try {
@@ -43600,6 +43833,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             targetDate: dayKey,
             newestOrderAt: newestMs ? new Date(newestMs).toISOString() : '', // V12.04
           });
+          // V12.39 — client renommé depuis le chargement précédent (même n° de commande) → la prépa suit le nouveau nom
+          try {
+            const ren = kbClientRenames(prevLoad && prevLoad.orders, [...res.orders, ...psKeep]);
+            if (Object.keys(ren).length) {
+              const done = await kbPrepRenameClients(dayKey, ren);
+              done.forEach(x => showToast(`🔁 Prépa rattachée au bon nom : ${x.from} → ${x.to}${x.cartons.length ? ` (${x.site === 'DOM' ? 'cartons' : 'casiers'} ${x.cartons.join(', ')})` : ''}`));
+            }
+          } catch (e) { console.warn('kbPrepRenameClients', e); showToast('⚠️ Client renommé : prépa non rattachée (' + (e.message || e) + ')'); }
           // V11.57 — casiers attribués tout de suite (même sans n° dans le JSON), mêmes n° au rechargement de 10h
           try {
             const rawCas = typeof v4Orders === 'string' ? JSON.parse(v4Orders) : v4Orders;
@@ -43649,11 +43890,9 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           });
           // Historique CA (1 doc/date) — alimente le tableau de bord Bilan
           try {
-            await storage.setDoc(
-              'ca_history', dayKey,
-              buildCaHistoryDoc(dayKey, res.caBySite, res.salesByProduct, res.orders.length, 'daily', res.manquants, res.remises, res.detail),
-              { replace: true }
-            );
+            const caDoc = buildCaHistoryDoc(dayKey, res.caBySite, res.salesByProduct, res.orders.length, 'daily', res.manquants, res.remises, res.detail);
+            await storage.setDoc('ca_history', dayKey, caDoc, { replace: true });
+            kbCaLightPut(dayKey, caDoc); // V12.38 — résumé (tuiles Aujourd'hui)
           } catch (e) { console.warn('ca_history', e); if (!session.isMaster) showToast('⚠️ Historique CA non écrit (droits) — à recharger par le master'); }
           // Garde-fou : on ne bascule le jour actif automatiquement que si le fichier
           // concerne AUJOURD'HUI. Pour une autre date (ex. demain préparé à l'avance),
@@ -45160,12 +45399,32 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           </div>}
         </div>);
     }
-    function KbCrateHead({ crate, items, photos, client, distribDate }) {
+    // V12.38 — badge « 📦 code de cagette » (listes master)
+    function KbCrBadge({ label }) {
+      return label ? <span style={{ background: '#e65100', color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 800, fontSize: 13 }}>📦 {label}</span> : null;
+    }
+    function KbCrateHead({ crate, items, photos, client, distribDate, blind, prep, onOpen, busy }) {
+      const [n, setN] = React.useState(null); // V12.38 — comptage préparateur (à l'aveugle)
       const ph = (photos || []).filter(p => p.crate === crate.id);
       const last = ph[ph.length - 1] || null;
       const exp = (items || []).reduce((t, x) => t + (Number(x.qty) || 1), 0);
       const expected = last && last.expected != null ? Number(last.expected) : exp;
       const short = last && Number(last.count) < expected;
+      if (blind) return ( // V12.38 — cagette FERMÉE : le préparateur compte d'abord, sans rien savoir du contenu
+        <div style={{ border: '4px dashed #e65100', borderRadius: 16, padding: '10px 12px', background: '#fff8e1', marginTop: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 24, fontWeight: 900, flex: 1, lineHeight: 1.15 }}>🔒 📦 {crate.label}</span>
+            {crate.site && <span style={{ background: kbSiteColor(crate.site), color: '#fff', borderRadius: 8, padding: '3px 10px', fontWeight: 700 }}>{crate.site}</span>}
+          </div>
+          <div style={{ fontSize: 17, fontWeight: 800, marginTop: 6 }}>Prends la cagette avec ce numéro et compte les articles dedans : combien tu en vois ?</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+            <button type="button" disabled={busy} onClick={() => setN(v => Math.max(0, (v == null ? 0 : v) - 1))} style={{ width: 60, height: 60, borderRadius: 12, fontSize: 30, fontWeight: 800, border: '2px solid #c62828', background: '#fff' }}>−</button>
+            <b style={{ flex: 1, textAlign: 'center', fontSize: 36, color: n == null ? '#bdbdbd' : '#1565c0' }}>{n == null ? '?' : n}</b>
+            <button type="button" disabled={busy} onClick={() => setN(v => (v == null ? 0 : v) + 1)} style={{ width: 60, height: 60, borderRadius: 12, fontSize: 30, fontWeight: 800, border: '2px solid #2e7d32', background: '#fff' }}>+</button>
+          </div>
+          <button type="button" disabled={busy || n == null} onClick={() => onOpen && onOpen(n, expected)} style={{ width: '100%', minHeight: 60, marginTop: 8, borderRadius: 14, border: 'none', background: n == null ? '#bdbdbd' : '#e65100', color: '#fff', fontSize: 19, fontWeight: 900 }}>{n == null ? 'Compte les articles' : `📦 Ouvrir la cagette (${n} article${n > 1 ? 's' : ''} vu${n > 1 ? 's' : ''})`}</button>
+        </div>);
+      const pc = prep ? Number(prep.count) : null, prepOff = prep && pc !== expected;
       return (
         <div style={{ border: '4px solid ' + (short ? '#c62828' : '#e65100'), borderRadius: 16, padding: '10px 12px', background: short ? '#fdecea' : '#fff3e0', marginTop: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -45175,6 +45434,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           {client && <div style={{ fontSize: 18, fontWeight: 800, color: '#1565c0' }}>👤 {client}{distribDate ? ' · distrib du ' + formatDateShort(distribDate) : ''}</div>}
           <div style={{ fontSize: 18, fontWeight: 800, marginTop: 2 }}>Prévu {expected} article{expected > 1 ? 's' : ''}{last ? <> · chauffeur <b style={{ color: short ? '#c62828' : '#2e7d32', fontSize: 22 }}>{last.count}</b> vu{Number(last.count) > 1 ? 's' : ''} ({last.by})</> : ''}</div>
           {short && <div style={{ fontSize: 16, fontWeight: 900, color: '#c62828' }}>⚠️ Il en manque {expected - Number(last.count)} : vérifie produit par produit (❓ pas trouvé si absent)</div>}
+          {prep && <div style={{ fontSize: 16, fontWeight: 800, marginTop: 2, color: prepOff ? '#c62828' : '#2e7d32' }}>🏭 Prépa : <b style={{ fontSize: 20 }}>{pc}</b> vu{pc > 1 ? 's' : ''} ({prep.by}){prepOff ? ` · écart de ${pc - expected > 0 ? '+' : ''}${pc - expected} : vérifie produit par produit` : ' ✓'}</div>}
           <KbPdpPhotoStrip photos={ph} />
         </div>);
     }
@@ -45836,7 +46096,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
       React.useEffect(() => {
         let alive = true;
-        storage.getAll('ca_history').then(arr => { if (alive) setDocs(arr || []); });
+        kbCaHistAll().then(arr => { if (alive) setDocs(arr || []); }); // V12.38 — cache local
         return () => { alive = false; };
       }, []);
 
@@ -49563,16 +49823,22 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
             }).catch(() => { setProducts([]); setProductsMeta(null); });
           }
         });
-        const u3 = storage.subscribe('consumers_cache', (arr) => {
-          if (arr.length) {
-            const merged = {};
-            const sorted = arr.sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
-            for (const c of sorted) Object.assign(merged, parseChunk(c));
-            setConsumersByEmail(merged);
-          }
-        });
+        // V12.38 — FACTURE : plus d'écoute permanente du fichier clients (5 Mo retéléchargés par chaque poste) :
+        //   on écoute seulement consumers_meta (minuscule) ; le fichier est relu depuis le cache local, et retéléchargé
+        //   seulement quand un nouveau fichier clients est chargé (uploadedAt change).
+        const u3 = () => {};
+        let consRev = null;
         const u4 = storage.subscribe('consumers_meta', (arr) => {
           if (arr.length) setConsumersMeta(arr[0]);
+          const m = arr[0] || {}, rev = m.uploadedAt ? String(m.uploadedAt) + '|' + (m.chunkCount || '') : '';
+          if (rev === consRev) return; consRev = rev;
+          kbCachedColl('consumers_cache', rev, m.chunkCount).then(list => {
+            if (!list || !list.length) return;
+            const merged = {};
+            const sorted = [...list].sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
+            for (const c of sorted) Object.assign(merged, parseChunk(c));
+            setConsumersByEmail(merged);
+          }).catch(e => console.warn('consumers_cache', e));
         });
         const u5 = storage.subscribe(`day_${activeDay()}_closure`, setClosures);
         const u6 = storage.subscribe(`day_${activeDay()}_arrivals`, setArrivalsLog);

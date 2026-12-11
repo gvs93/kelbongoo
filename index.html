@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.37) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.39) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -36,7 +36,8 @@
     import {
       getFirestore, collection, doc, setDoc, getDoc, getDocs,
       onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
-      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate
+      initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate,
+      getDocsFromCache, documentId
     } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
     import {
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
@@ -47,6 +48,7 @@
       initializeApp, getFirestore, collection, doc, setDoc, getDoc, getDocs,
       onSnapshot, query, where, deleteDoc, updateDoc, writeBatch, serverTimestamp, runTransaction,
       initializeFirestore, persistentLocalCache, persistentMultipleTabManager, clearIndexedDbPersistence, terminate,
+      getDocsFromCache, documentId,
       getAuth, onAuthStateChanged, signInWithEmailAndPassword, signInWithCustomToken,
       GoogleAuthProvider, signInWithPopup, signOut,
       getFunctions, httpsCallable
@@ -746,7 +748,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.37';
+const APP_VERSION = 'V12.39';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -2328,22 +2330,285 @@ function kbKoRows(o, arrivedLines) {
   const k = kbClientKey(o);
   return (o.removed || []).filter(r => r._lmKo && !(arrivedLines || []).some(l => kbLmMatch(l, r) && (!l._alloc || (Number(l._alloc[k]) || 0) > 0)));
 }
+function kbClientRenames(prevOrders, newOrders) {
+  const idsOf = o => o && (o._subOrderIds || [o.orderId]) || [];
+  const prevBy = {};
+  (prevOrders || []).forEach(o => idsOf(o).forEach(id => {
+    if (id) prevBy[String(id)] = o;
+  }));
+  const stillUsed = new Set((newOrders || []).map(o => String(o.site || '').toUpperCase() + '||' + (o.name || '(client)')));
+  const out = {};
+  (newOrders || []).forEach(o => {
+    const site = String(o.site || '').toUpperCase(),
+      nn = o.name || '(client)';
+    idsOf(o).forEach(id => {
+      const p = prevBy[String(id)];
+      if (!p) return;
+      const on = p.name || '(client)',
+        ps = String(p.site || '').toUpperCase();
+      if (ps !== site || on === nn) return;
+      const oldK = site + '||' + on,
+        newK = site + '||' + nn;
+      if (stillUsed.has(oldK)) return;
+      out[oldK] = newK;
+    });
+  });
+  return out;
+}
+async function kbPrepRenameClients(dayKey, renames) {
+  const olds = Object.keys(renames || {});
+  if (!olds.length) return [];
+  const col = `day_${dayKey}_prep`;
+  const docs = await storage.getAll(col).catch(() => []);
+  const byId = {};
+  (docs || []).forEach(d => {
+    byId[String(d.id)] = d;
+  });
+  const clean = d => {
+    const x = {
+      ...d
+    };
+    delete x.id;
+    delete x._ts;
+    return x;
+  };
+  const done = [];
+  for (const oldK of olds) {
+    const newK = renames[oldK],
+      [site, oldName] = oldK.split('||'),
+      newName = newK.split('||').slice(1).join('||');
+    let moved = 0,
+      cartons = [];
+    for (const d of docs || []) {
+      const id = String(d.id || ''),
+        m = id.match(/^(st|pc|pd|rc|cs)\|(.*)$/);
+      if (!m) continue;
+      let k = m[2];
+      try {
+        k = decodeURIComponent(k);
+      } catch (_) {}
+      let nk = null;
+      if (m[1] === 'cs') {
+        if (k === oldK) nk = newK;
+      } else if (k.startsWith(oldK + '||')) nk = newK + k.slice(oldK.length);
+      if (!nk) continue;
+      const nid = m[1] + '|' + encodeURIComponent(nk),
+        cur = byId[nid];
+      if (m[1] === 'cs') {
+        const oldN = (d.nums || []).map(String),
+          curN = cur ? (cur.nums || []).map(String) : [];
+        const nums = [...oldN, ...curN.filter(v => !oldN.includes(v))];
+        cartons = nums;
+        await storage.setDoc(col, nid, {
+          ...(cur ? clean(cur) : {}),
+          ...clean(d),
+          nums,
+          renamedFrom: oldName
+        }, {
+          replace: true
+        });
+      } else if (!cur) {
+        await storage.setDoc(col, nid, {
+          ...clean(d),
+          renamedFrom: oldName
+        }, {
+          replace: true
+        });
+      }
+      await storage.deleteDoc(col, id).catch(() => {});
+      moved++;
+    }
+    for (const d of docs || []) {
+      const id = String(d.id || '');
+      if (!id.startsWith('cn|')) continue;
+      if (String(d.site || '').toUpperCase() === site && String(d.client || '') === oldName) await storage.setDoc(col, id, {
+        client: newName,
+        renamedFrom: oldName
+      });
+    }
+    if (moved) done.push({
+      from: oldName,
+      to: newName,
+      site,
+      cartons
+    });
+  }
+  return done;
+}
+function kbCaLightOf(d) {
+  const cbs = {};
+  Object.entries(d && d.caBySite || {}).forEach(([k, v]) => {
+    cbs[k] = {
+      reel_cents: Number(v && v.reel_cents) || 0,
+      manquant_cents: Number(v && v.manquant_cents) || 0,
+      remise_cents: Number(v && v.remise_cents) || 0,
+      orders: Number(v && v.orders) || 0
+    };
+  });
+  return {
+    t: d && d.totals || totalsFromCaBySite(cbs),
+    n: Number(d && d.ordersCount) || 0,
+    s: cbs,
+    w: d && d.dow != null ? d.dow : null
+  };
+}
+async function kbCaLightPut(dk, doc) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dk || ''))) return;
+  try {
+    await storage.setDoc('v4_cache', 'calight_' + dk.slice(0, 4), {
+      days: {
+        [dk]: JSON.stringify(kbCaLightOf(doc))
+      }
+    });
+  } catch (e) {
+    console.warn('calight', e);
+  }
+}
+async function kbCaLightPutMany(map) {
+  const byY = {};
+  Object.entries(map || {}).forEach(([dk, d]) => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dk)) (byY[dk.slice(0, 4)] = byY[dk.slice(0, 4)] || {})[dk] = JSON.stringify(kbCaLightOf(d));
+  });
+  for (const [y, days] of Object.entries(byY)) {
+    try {
+      await storage.setDoc('v4_cache', 'calight_' + y, {
+        days
+      });
+    } catch (e) {
+      console.warn('calight', e);
+    }
+  }
+  return Object.keys(byY);
+}
+let __kbCaLightMemo = null;
+function kbCaLightDocs() {
+  if (__kbCaLightMemo && Date.now() - __kbCaLightMemo.t < 5 * 60 * 1000) return __kbCaLightMemo.p;
+  const p = (async () => {
+    let meta = null;
+    try {
+      meta = await storage.getDoc('v4_cache', 'calight_meta');
+    } catch (_) {}
+    if (!meta || !meta.built) {
+      if (!kbIsSecure()) return kbCaHistAll();
+      const all = await kbCaHistAll();
+      const map = {};
+      (all || []).forEach(d => {
+        const dk = String(d.date || d.id || '');
+        map[dk] = d;
+      });
+      const years = await kbCaLightPutMany(map);
+      try {
+        await storage.setDoc('v4_cache', 'calight_meta', {
+          built: true,
+          years,
+          at: new Date().toISOString()
+        });
+      } catch (_) {}
+      return all;
+    }
+    const y0 = 2023,
+      y1 = Number(todayKey().slice(0, 4)),
+      out = [];
+    const docs = await Promise.all(Array.from({
+      length: y1 - y0 + 1
+    }, (_, i) => storage.getDoc('v4_cache', 'calight_' + (y0 + i)).catch(() => null)));
+    docs.forEach(d => Object.entries(d && d.days || {}).forEach(([dk, x0]) => {
+      let x = x0;
+      if (typeof x === 'string') {
+        try {
+          x = JSON.parse(x);
+        } catch (_) {
+          x = null;
+        }
+      }
+      if (x) out.push({
+        id: dk,
+        date: dk,
+        totals: x.t,
+        ordersCount: x.n,
+        caBySite: x.s || {},
+        dow: x.w
+      });
+    }));
+    return out;
+  })();
+  __kbCaLightMemo = {
+    t: Date.now(),
+    p
+  };
+  p.catch(() => {
+    __kbCaLightMemo = null;
+  });
+  return p;
+}
 async function kbRankAttach(orders, dayKey) {
   try {
     const from = addDays(dayKey, -365),
-      to = addDays(dayKey, -1),
-      acc = {};
-    const docs = await storage.getAll('ca_history');
-    for (const d of docs || []) {
-      const id = String(d.id || d.date || '');
-      if (!(id >= from && id <= to)) continue;
-      const sd = kbDocJ(d, 'siteDetailJ');
-      if (!sd) continue;
+      to = addDays(dayKey, -1);
+    let rev = 'r0';
+    try {
+      const m = await storage.getDoc('app_config', 'ca_hist_rev');
+      if (m && m.rev) rev = String(m.rev);
+    } catch (_) {}
+    let R = null;
+    try {
+      R = await storage.getDoc('v4_cache', 'carank');
+    } catch (_) {}
+    let acc = null;
+    const addDoc = (a, d, sign) => {
+      const sd = d && kbDocJ(d, 'siteDetailJ');
+      if (!sd) return;
       for (const v of Object.values(sd)) for (const [cid, x] of Object.entries(v && v.cl || {})) {
-        const a = acc[cid] || (acc[cid] = [0, 0]);
-        a[0] += Number(x && x[0]) || 0;
-        a[1] += Number(x && x[1]) || 0;
+        const e = a[cid] || (a[cid] = [0, 0]);
+        e[0] += sign * (Number(x && x[0]) || 0);
+        e[1] += sign * (Number(x && x[1]) || 0);
+        if (e[0] <= 0.5 && e[1] <= 0) delete a[cid];
       }
+    };
+    const fresh = R && R.clJ && R.rev === rev && R.asOf && R.from && R.asOf <= to && R.from <= from && R.builtAt && Date.now() - Date.parse(R.builtAt) < 7 * 86400000 && Date.parse(to) - Date.parse(R.asOf) <= 31 * 86400000;
+    if (fresh) {
+      acc = JSON.parse(R.clJ);
+      if (R.asOf !== to || R.from !== from) {
+        const addK = [],
+          remK = [];
+        for (let d = addDays(R.asOf, 1); d <= to; d = addDays(d, 1)) addK.push(d);
+        for (let d = R.from; d < from; d = addDays(d, 1)) remK.push(d);
+        const get = dk => storage.getDoc('ca_history', dk).catch(() => null);
+        const [A, Rm] = await Promise.all([Promise.all(addK.map(get)), Promise.all(remK.map(get))]);
+        A.forEach(d => addDoc(acc, d, 1));
+        Rm.forEach(d => addDoc(acc, d, -1));
+        try {
+          await storage.setDoc('v4_cache', 'carank', {
+            asOf: to,
+            from,
+            rev,
+            clJ: JSON.stringify(acc),
+            builtAt: R.builtAt,
+            updatedAt: new Date().toISOString()
+          }, {
+            replace: true
+          });
+        } catch (_) {}
+      }
+    } else {
+      acc = {};
+      const docs = await kbCaHistAll();
+      for (const d of docs || []) {
+        const id = String(d.id || d.date || '');
+        if (id >= from && id <= to) addDoc(acc, d, 1);
+      }
+      try {
+        await storage.setDoc('v4_cache', 'carank', {
+          asOf: to,
+          from,
+          rev,
+          clJ: JSON.stringify(acc),
+          builtAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        }, {
+          replace: true
+        });
+      } catch (_) {}
     }
     let n = 0;
     (orders || []).forEach(o => {
@@ -2387,7 +2652,8 @@ async function initFirebase() {
         const F = window.__firebase;
         if (F.initializeFirestore && F.persistentLocalCache) db = F.initializeFirestore(app, {
           localCache: F.persistentLocalCache({
-            tabManager: F.persistentMultipleTabManager()
+            tabManager: F.persistentMultipleTabManager(),
+            cacheSizeBytes: 250 * 1024 * 1024
           })
         });
       } catch (e) {
@@ -2515,6 +2781,69 @@ function kbSolFixOrder(o) {
 const kbIsDayOrders = c => /^day_.+_orders$/.test(c);
 const kbOrdersRead1 = (c, doc) => kbIsDayOrders(c) ? kbCleanDayOrders(doc) : doc;
 const kbOrdersRead = (c, arr) => kbIsDayOrders(c) ? (arr || []).map(kbCleanDayOrders) : arr;
+async function kbCachedColl(c, rev, minN) {
+  const F = typeof fb !== 'undefined' && fb ? fb : null;
+  if (!F || !F.getDocsFromCache) return storage.getAll(c);
+  let ls = '',
+    lsN = 0;
+  try {
+    ls = localStorage.getItem('kb_rev_' + c) || '';
+    lsN = Number(localStorage.getItem('kb_revn_' + c)) || 0;
+  } catch (_) {}
+  const col = F.collection(F.db, c);
+  if (rev && ls === rev) {
+    try {
+      const sc = await F.getDocsFromCache(col);
+      if (sc.docs.length && sc.docs.length >= Math.max(lsN, Number(minN) || 0)) return sc.docs.map(d => ({
+        id: d.id,
+        ...d.data()
+      }));
+    } catch (_) {}
+  }
+  const sn = await F.getDocs(col);
+  const out = sn.docs.map(d => ({
+    id: d.id,
+    ...d.data()
+  }));
+  if (rev) {
+    try {
+      localStorage.setItem('kb_rev_' + c, rev);
+      localStorage.setItem('kb_revn_' + c, String(out.length));
+    } catch (_) {}
+  }
+  return out;
+}
+let __kbCaMemo = null;
+function kbCaHistAll() {
+  if (__kbCaMemo && Date.now() - __kbCaMemo.t < 10 * 60 * 1000) return __kbCaMemo.p;
+  const p = (async () => {
+    const F = typeof fb !== 'undefined' && fb ? fb : null;
+    const from = addDays(todayKey(), -372);
+    if (!F || !F.documentId) return ((await storage.getAll('ca_history')) || []).filter(d => String(d.id || d.date || '') >= from);
+    const sn = await F.getDocs(F.query(F.collection(F.db, 'ca_history'), F.where(F.documentId(), '>=', from)));
+    return sn.docs.map(d => ({
+      id: d.id,
+      ...d.data()
+    }));
+  })();
+  __kbCaMemo = {
+    t: Date.now(),
+    p
+  };
+  p.catch(() => {
+    __kbCaMemo = null;
+  });
+  return p;
+}
+async function kbCaHistBump() {
+  __kbCaMemo = null;
+  try {
+    await storage.setDoc('app_config', 'ca_hist_rev', {
+      rev: Date.now().toString(36),
+      at: new Date().toISOString()
+    });
+  } catch (_) {}
+}
 const kbCleanDayOrders = doc => doc && Array.isArray(doc.orders) ? {
   ...doc,
   orders: kbDropSuperseded(doc.orders, KB_ACC_NORM).map(kbSolFixOrder)
@@ -4342,7 +4671,7 @@ function parseOrdersJSON(jsonText, prodById, consById, statusKeep) {
         const _od = _ts ? kbParisParts(_ts).ymd : null;
         return _od ? cons.firstOrder >= addDays(_od, -1) : false;
       })(),
-      name: cons ? cons.nom : `${o.firstname || ''} ${o.lastname || ''}`.trim() || String(o.consumer_name || o.name || '').trim() || String(o.consumer_email || o.email || '').trim() || '(client inconnu)',
+      name: cons && String(cons.nom || '').trim() ? cons.nom : `${o.firstname || ''} ${o.lastname || ''}`.trim() || String(o.consumer_name || o.name || '').trim() || String(cons && cons.email || o.consumer_email || o.email || '').trim() || `(client inconnu ·${String(oid(o._id)).slice(-4)})`,
       email: cons ? cons.email : String(o.consumer_email || o.email || '').trim().toLowerCase(),
       tel: cons ? cons.tel : String(o.tel || o.telephone || o.phone || '').replace(/\s+/g, ''),
       firstname: cons ? cons.firstname || '' : String(o.firstname || '').trim(),
@@ -50201,7 +50530,7 @@ function PrepaDuJourPage({
     }
     if (day === todayKey()) showToast('🥬 Prépa le jour même : pas de rajout F&L Rungis (il arriverait après la distribution)');else try {
       const rj = await kbAutoRajoutRungis(day, user);
-      if (rj.skipped) showToast('🥬 Rajout F&L Rungis : déjà envoyé pour ce jour');else if (rj.empty) showToast('🥬 Aucun rajout F&L à demander à Rungis' + (rj.todo ? ` (${rj.todo} produit(s) à rapprocher — Henry/Raimbaud prévenus)` : ''));else showToast(rj.ok ? `🥬 Rajout F&L envoyé à Rungis : ${rj.count} produit(s) · ${rj.colis} colis${rj.todo ? ` · ${rj.todo} à rapprocher (Master › F&L)` : ''}` : '⚠️ Rajout F&L Rungis non envoyé : ' + rj.error + ' — Master › Fruits & légumes');
+      if (rj.noPrep) showToast(`🥬 Pas de rajout F&L : pas de prépa le ${formatDateShort(day)} (personne pour l'ajouter)`);else if (rj.skipped) showToast('🥬 Rajout F&L Rungis : déjà envoyé pour ce jour');else if (rj.empty) showToast('🥬 Aucun rajout F&L à demander à Rungis' + (rj.todo ? ` (${rj.todo} produit(s) à rapprocher — Henry/Raimbaud prévenus)` : ''));else showToast(rj.ok ? `🥬 Rajout F&L envoyé à Rungis : ${rj.count} produit(s) · ${rj.colis} colis${rj.todo ? ` · ${rj.todo} à rapprocher (Master › F&L)` : ''}` : '⚠️ Rajout F&L Rungis non envoyé : ' + rj.error + ' — Master › Fruits & légumes');
     } catch (e) {
       showToast('⚠️ Rajout F&L Rungis non envoyé : ' + e.message + ' — Master › Fruits & légumes');
     }
@@ -60515,7 +60844,7 @@ function CaDashboard({
   });
   React.useEffect(() => {
     let alive = true;
-    storage.getAll('ca_history').then(arr => {
+    kbCaHistAll().then(arr => {
       if (alive) setAll(arr || []);
     });
     return () => {
@@ -64066,6 +64395,8 @@ function KbWbHistLoad({
           replace: true
         });
       }
+      await kbCaLightPutMany(Object.fromEntries(dates.map(dk => [dk, docsW[dk]])));
+      await kbCaHistBump();
       setDone({
         n: dates.length,
         a: dates[0],
@@ -64442,7 +64773,7 @@ function KbHomeStats({
   const [open, setOpen] = React.useState('');
   React.useEffect(() => {
     let alive = true;
-    storage.getAll('ca_history').then(a => {
+    kbCaLightDocs().then(a => {
       if (alive) setDocs(a || []);
     }).catch(() => {
       if (alive) setDocs([]);
@@ -64613,10 +64944,39 @@ function KbHomeStats({
     } catch (_) {}
     goSub('ca');
   };
-  return React.createElement(React.Fragment, null, React.createElement(KbWeekBilanCard, {
-    docs: docs,
-    onMore: more
-  }), React.createElement("div", {
+  return React.createElement(React.Fragment, null, React.createElement("div", {
+    className: "card",
+    style: {
+      padding: '12px 14px',
+      cursor: 'pointer',
+      display: 'flex',
+      alignItems: 'center',
+      gap: 10
+    },
+    onClick: more
+  }, React.createElement("span", {
+    style: {
+      fontSize: 28
+    }
+  }, "\uD83D\uDCCA"), React.createElement("span", {
+    style: {
+      flex: 1
+    }
+  }, React.createElement("b", {
+    style: {
+      fontSize: 17
+    }
+  }, "Bilan de la semaine"), React.createElement("span", {
+    style: {
+      display: 'block',
+      fontSize: 12,
+      color: 'var(--ink-mute)'
+    }
+  }, "clients, nouveaux, comparaisons N-1 \u2014 charg\xE9 \xE0 la demande")), React.createElement("span", {
+    style: {
+      fontSize: 20
+    }
+  }, "\u203A")), React.createElement("div", {
     className: "card",
     style: {
       padding: '12px 14px'
@@ -72275,7 +72635,35 @@ function PdpReturnsPage({
   };
   const now = () => new Date().toISOString();
   const denied = e => showToast(e && /permission/i.test(String(e.code || e.message)) ? '⛔ Non autorisé (récupéré par quelqu\'un d\'autre ?)' : 'Erreur : ' + (e && e.message || e));
+  const canRecover = isDriver || isMaster;
+  const onlyDriver = () => showToast('⛔ Seul le chauffeur valide la récupération (depuis son écran Rungis).');
+  const crPrep = id => B && B.tm && B.tm['_crateprep_' + id] || null;
+  const crOpen = id => isMaster || !!crPrep(id);
+  const openCrate = async (crate, n, expected) => {
+    if (!confirm(`${crate.label}\nTu as compté ${n} article${n > 1 ? 's' : ''} dans la cagette. C'est bien ça ?`)) return;
+    setBusy(true);
+    try {
+      await storage.setDoc('pdp_treatments', '_crateprep_' + crate.id, {
+        id: '_crateprep_' + crate.id,
+        crate: crate.id,
+        crateLabel: crate.label || '',
+        site: crate.site || '',
+        count: Number(n) || 0,
+        expected: Number(expected) || 0,
+        by: session.name,
+        at: now()
+      });
+    } catch (e) {
+      showToast('Erreur : ' + (e && e.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const toggleManual = async r => {
+    if (!canRecover) {
+      onlyDriver();
+      return;
+    }
     try {
       if (r.status === 'recovered') {
         await storage.setDoc('pdp_returns', r.id, {
@@ -72297,6 +72685,10 @@ function PdpReturnsPage({
     }
   };
   const toggleOrder = async f => {
+    if (!canRecover) {
+      onlyDriver();
+      return;
+    }
     try {
       const pid = String(f.orderId || f.id);
       const val = f.pdpRecoveredAt ? {
@@ -72657,7 +73049,8 @@ function PdpReturnsPage({
       border: '3px solid ' + (done ? '#2e7d32' : color),
       borderRadius: 16,
       background: done ? '#e8f5e9' : 'var(--bg-card)',
-      cursor: 'pointer'
+      cursor: canRecover ? 'pointer' : 'default',
+      opacity: canRecover ? 1 : 0.85
     }
   }, children);
   const Check = ({
@@ -72867,9 +73260,10 @@ function PdpReturnsPage({
     }, "\uD83D\uDE9A \xC0 r\xE9cup\xE9rer aux boutiques"), React.createElement("div", {
       style: {
         fontSize: 15,
-        color: 'var(--ink-soft)'
+        color: canRecover ? 'var(--ink-soft)' : '#b71c1c',
+        fontWeight: canRecover ? 400 : 800
       }
-    }, "Touche une ligne quand c'est dans le camion. Pas trouv\xE9 ? Laisse d\xE9coch\xE9."), B.ready ? recoverView() : React.createElement("p", null, "Chargement\u2026"));
+    }, canRecover ? "Touche une ligne quand c'est dans le camion. Pas trouvé ? Laisse décoché." : "👁️ Lecture seule : seul le chauffeur coche ce qu'il a mis dans le camion."), B.ready ? recoverView() : React.createElement("p", null, "Chargement\u2026"));
   }
   if (isDriver) {
     return React.createElement("div", {
@@ -73010,7 +73404,7 @@ function PdpReturnsPage({
   };
   const masterPanel = () => {
     if (!isMaster || !B.ready) return null;
-    const manAll = (B.manualAll || []).filter(r => r.status !== 'treated' || kbIsToday(r.treatedAt));
+    const manAll = (B.manualAll || []).filter(r => r.status !== 'treated' || kbIsToday(r.treatedAt)).sort((a, b) => String(a.site || '').localeCompare(String(b.site || '')) || (Number(a.crateNo) || 999) - (Number(b.crateNo) || 999));
     const lines = [];
     (B.orders || []).forEach(f => (f.items || []).forEach((it, idx) => {
       const id = B.lineId(f, it, idx);
@@ -73122,7 +73516,9 @@ function PdpReturnsPage({
           padding: '2px 8px',
           fontWeight: 700
         }
-      }, r.site), React.createElement("b", {
+      }, r.site), r.crateId ? React.createElement(KbCrBadge, {
+        label: r.crateLabel || kbCrateLabel(r.site, r.crateNo)
+      }) : null, React.createElement("b", {
         style: {
           fontSize: 17
         }
@@ -73192,7 +73588,9 @@ function PdpReturnsPage({
         padding: '2px 8px',
         fontWeight: 700
       }
-    }, L.f.site), React.createElement("b", {
+    }, L.f.site), kbOrderCrate(L.f) ? React.createElement(KbCrBadge, {
+      label: kbOrderCrate(L.f).label || kbCrateLabel(L.f.site, kbOrderCrate(L.f).no)
+    }) : null, React.createElement("b", {
       style: {
         fontSize: 17
       }
@@ -73279,7 +73677,9 @@ function PdpReturnsPage({
         padding: '2px 8px',
         fontWeight: 700
       }
-    }, r.site), React.createElement("b", {
+    }, r.site), r.crateId ? React.createElement(KbCrBadge, {
+      label: r.crateLabel || kbCrateLabel(r.site, r.crateNo)
+    }) : null, React.createElement("b", {
       style: {
         fontSize: 16
       }
@@ -73312,7 +73712,9 @@ function PdpReturnsPage({
         padding: '2px 8px',
         fontWeight: 700
       }
-    }, f.site), React.createElement("b", {
+    }, f.site), kbOrderCrate(f) ? React.createElement(KbCrBadge, {
+      label: kbOrderCrate(f).label || kbCrateLabel(f.site, kbOrderCrate(f).no)
+    }) : null, React.createElement("b", {
       style: {
         fontSize: 16
       }
@@ -73375,8 +73777,16 @@ function PdpReturnsPage({
         produit: x.produit || x.productLabel,
         qty: kbRetUnits(x)
       })),
-      photos: photosAll
-    }), React.createElement("div", {
+      photos: photosAll,
+      blind: !crOpen(r.crateId),
+      prep: crPrep(r.crateId),
+      busy: busy,
+      onOpen: (n, exp) => openCrate({
+        id: r.crateId,
+        label: r.crateLabel || kbCrateLabel(r.site, r.crateNo),
+        site: r.site
+      }, n, exp)
+    }), (!r.crateId || crOpen(r.crateId)) && React.createElement("div", {
       style: {
         border: '3px solid #1565c0',
         borderRadius: 16,
@@ -73481,8 +73891,16 @@ function PdpReturnsPage({
       produit: it.produit,
       qty: Math.max(1, Number(it.qty) || 1)
     })),
-    photos: photosAll
-  }), React.createElement("div", {
+    photos: photosAll,
+    blind: !crOpen(kbOrderCrate(L.f).id),
+    prep: crPrep(kbOrderCrate(L.f).id),
+    busy: busy,
+    onOpen: (n, exp) => openCrate({
+      ...kbOrderCrate(L.f),
+      label: kbOrderCrate(L.f).label || kbCrateLabel(L.f.site, kbOrderCrate(L.f).no),
+      site: L.f.site
+    }, n, exp)
+  }), (!kbOrderCrate(L.f) || crOpen(kbOrderCrate(L.f).id)) && React.createElement("div", {
     style: {
       border: '3px solid #1565c0',
       borderRadius: 16,
@@ -73594,7 +74012,7 @@ function PdpReturnsPage({
       fontWeight: 600,
       color: 'var(--ink-soft)'
     }
-  }, B.ready ? B.toRecover ? 'Touche pour voir la liste par boutique' : '👍 Rien à récupérer' : 'Chargement…')), React.createElement("span", {
+  }, B.ready ? B.toRecover ? canRecover ? 'Touche pour voir la liste par boutique' : 'Voir la liste (le chauffeur coche, pas la prépa)' : '👍 Rien à récupérer' : 'Chargement…')), React.createElement("span", {
     style: {
       fontSize: 40,
       fontWeight: 700,
@@ -76171,7 +76589,18 @@ function FlSheetOptions({
     value: o.value
   }, o.label));
 }
+async function kbPrepOnDistribDay(day) {
+  const nxt = addDays(day, 1);
+  try {
+    await kbSameDayLoad();
+  } catch (_) {}
+  return isDistribDay(nxt) && !kbIsSameDay(nxt);
+}
 async function kbAutoRajoutRungis(day, by) {
+  if (!(await kbPrepOnDistribDay(day))) return {
+    ok: true,
+    noPrep: true
+  };
   const prev = await storage.getDoc('fl_rupture_sent', day).catch(() => null);
   if (prev && prev.sentAt) return {
     ok: true,
@@ -90205,6 +90634,7 @@ function RungisRetoursView({
     const n = cnt[c.id],
       img = '';
     if (n == null) return;
+    if (drv && !confirm(`${c.label}\nTu as compté ${n} article${n > 1 ? 's' : ''} dans la cagette. C'est bien ça ?`)) return;
     if (!c.ready && !confirm(`${c.label} n'a pas encore été fermée par la boutique.\nLa prendre quand même ?`)) return;
     setBusy(true);
     try {
@@ -90281,7 +90711,7 @@ function RungisRetoursView({
         delete k[c.id];
         return k;
       });
-      if (!countOk) showToast('⚠️ Cagette prise, mais comptage non enregistré (règles V11.68 à publier) — préviens Henry');else if (Number(n) < c.expected) showToast(`✓ ${c.label} prise · ${n}/${c.expected} → Raimbaud est prévenu, l'entrepôt vérifiera le détail`);else muCelebrate(Number(n) || c.expected, 'article(s) dans le camion');
+      if (!countOk) showToast('⚠️ Cagette prise, mais comptage non enregistré (règles V11.68 à publier) — préviens Henry');else if (drv) muCelebrate(Number(n) || 1, 'article(s) dans le camion');else if (Number(n) < c.expected) showToast(`✓ ${c.label} prise · ${n}/${c.expected} → Raimbaud est prévenu, l'entrepôt vérifiera le détail`);else muCelebrate(Number(n) || c.expected, 'article(s) dans le camion');
     } catch (e) {
       denied(e);
     } finally {
@@ -91041,7 +91471,7 @@ function RungisRetoursView({
           fontWeight: 800,
           color: '#757575'
         }
-      }, "\uD83D\uDD13 Pas encore ferm\xE9e par la boutique"), React.createElement("div", {
+      }, "\uD83D\uDD13 Pas encore ferm\xE9e par la boutique"), !drv && React.createElement("div", {
         style: {
           fontSize: 20,
           fontWeight: 800,
@@ -91052,7 +91482,12 @@ function RungisRetoursView({
           fontSize: 28,
           color: '#e65100'
         }
-      }, c.expected), " article", c.expected > 1 ? 's' : ''), React.createElement("details", {
+      }, c.expected), " article", c.expected > 1 ? 's' : '', " ", React.createElement("span", {
+        style: {
+          fontSize: 13,
+          color: '#757575'
+        }
+      }, "(cach\xE9 au chauffeur)")), !drv && React.createElement("details", {
         style: {
           fontSize: 15,
           marginTop: 2
@@ -91070,7 +91505,7 @@ function RungisRetoursView({
           fontWeight: 800,
           marginTop: 8
         }
-      }, "Combien d'articles tu vois ?"), React.createElement("div", {
+      }, "Compte les articles dans la cagette : combien tu en vois ?"), React.createElement("div", {
         style: {
           display: 'flex',
           alignItems: 'center',
@@ -91082,7 +91517,7 @@ function RungisRetoursView({
         disabled: busy,
         onClick: () => setCnt(o => ({
           ...o,
-          [c.id]: Math.max(0, (o[c.id] == null ? c.expected : o[c.id]) - 1)
+          [c.id]: Math.max(0, (o[c.id] == null ? 0 : o[c.id]) - 1)
         })),
         style: {
           width: 60,
@@ -91098,14 +91533,14 @@ function RungisRetoursView({
           flex: 1,
           textAlign: 'center',
           fontSize: 36,
-          color: n == null ? '#bdbdbd' : n < c.expected ? '#c62828' : '#2e7d32'
+          color: n == null ? '#bdbdbd' : '#1565c0'
         }
       }, n == null ? '?' : n), React.createElement("button", {
         type: "button",
         disabled: busy,
         onClick: () => setCnt(o => ({
           ...o,
-          [c.id]: (o[c.id] == null ? c.expected - 1 : o[c.id]) + 1
+          [c.id]: (o[c.id] == null ? 0 : o[c.id]) + 1
         })),
         style: {
           width: 60,
@@ -91116,7 +91551,7 @@ function RungisRetoursView({
           border: '2px solid #2e7d32',
           background: '#fff'
         }
-      }, "+")), n == null && React.createElement("button", {
+      }, "+")), n == null && !drv && React.createElement("button", {
         type: "button",
         disabled: busy,
         onClick: () => setCnt(o => ({
@@ -91134,7 +91569,7 @@ function RungisRetoursView({
           fontSize: 17,
           fontWeight: 800
         }
-      }, "\u2713 J'en vois bien ", c.expected), n != null && n < c.expected && React.createElement("div", {
+      }, "\u2713 J'en vois bien ", c.expected), !drv && n != null && n < c.expected && React.createElement("div", {
         style: {
           fontSize: 15,
           fontWeight: 800,
@@ -96296,6 +96731,8 @@ function AdminPage({
         });
         caTot += docs[dk].totals.reel;
       }
+      await kbCaLightPutMany(docs);
+      await kbCaHistBump();
       setHistResult({
         dates: dates.length,
         first: dates[0],
@@ -96378,6 +96815,17 @@ function AdminPage({
           return;
         }
         if (dom.length && sans.length && sans.length < dom.length) showToast(`⚠️ ${sans.length}/${dom.length} client(s) DOM sans créneau dans le fichier → plage du jour (corrigeable : Master › DOM)`);
+      }
+      {
+        const sansNom = (res.orders || []).filter(o => /^\(client inconnu/.test(String(o.name || '')));
+        if (sansNom.length) {
+          const nDom = sansNom.filter(o => String(o.site || '').toUpperCase() === 'DOM').length;
+          if (!window.confirm(`⚠️ ${sansNom.length} COMMANDE(S) SANS NOM${nDom ? ` (dont ${nDom} LIVRAISON À DOMICILE)` : ''}\n\n${sansNom.slice(0, 12).map(o => `• ${o.site} · ${o.name} · ${o.email || 'sans e-mail'}`).join('\n')}${sansNom.length > 12 ? '\n…' : ''}\n\nCes clients ne sont pas dans le fichier Clients (nouveau compte ?). Conseil : recharge d'abord le fichier Clients, puis les commandes.\n\nOK = charger quand même · Annuler = ne rien charger`)) {
+            showToast('Chargement annulé');
+            setBusy(false);
+            return;
+          }
+        }
       }
       try {
         const rawV4 = typeof v4Orders === 'string' ? JSON.parse(v4Orders) : v4Orders;
@@ -96467,6 +96915,16 @@ function AdminPage({
         newestOrderAt: newestMs ? new Date(newestMs).toISOString() : ''
       });
       try {
+        const ren = kbClientRenames(prevLoad && prevLoad.orders, [...res.orders, ...psKeep]);
+        if (Object.keys(ren).length) {
+          const done = await kbPrepRenameClients(dayKey, ren);
+          done.forEach(x => showToast(`🔁 Prépa rattachée au bon nom : ${x.from} → ${x.to}${x.cartons.length ? ` (${x.site === 'DOM' ? 'cartons' : 'casiers'} ${x.cartons.join(', ')})` : ''}`));
+        }
+      } catch (e) {
+        console.warn('kbPrepRenameClients', e);
+        showToast('⚠️ Client renommé : prépa non rattachée (' + (e.message || e) + ')');
+      }
+      try {
         const rawCas = typeof v4Orders === 'string' ? JSON.parse(v4Orders) : v4Orders;
         const rc = await kbAssignCasiersOnLoad(dayKey, [...res.orders, ...psKeep], Array.isArray(rawCas) ? rawCas : rawCas.orders || []);
         const bits = [];
@@ -96525,9 +96983,11 @@ function AdminPage({
         uploadedAt: new Date().toISOString()
       });
       try {
-        await storage.setDoc('ca_history', dayKey, buildCaHistoryDoc(dayKey, res.caBySite, res.salesByProduct, res.orders.length, 'daily', res.manquants, res.remises, res.detail), {
+        const caDoc = buildCaHistoryDoc(dayKey, res.caBySite, res.salesByProduct, res.orders.length, 'daily', res.manquants, res.remises, res.detail);
+        await storage.setDoc('ca_history', dayKey, caDoc, {
           replace: true
         });
+        kbCaLightPut(dayKey, caDoc);
       } catch (e) {
         console.warn('ca_history', e);
         if (!session.isMaster) showToast('⚠️ Historique CA non écrit (droits) — à recharger par le master');
@@ -99617,18 +100077,131 @@ function KbCrateFinder({
     }
   }, r.where)))))));
 }
+function KbCrBadge({
+  label
+}) {
+  return label ? React.createElement("span", {
+    style: {
+      background: '#e65100',
+      color: '#fff',
+      borderRadius: 8,
+      padding: '2px 8px',
+      fontWeight: 800,
+      fontSize: 13
+    }
+  }, "\uD83D\uDCE6 ", label) : null;
+}
 function KbCrateHead({
   crate,
   items,
   photos,
   client,
-  distribDate
+  distribDate,
+  blind,
+  prep,
+  onOpen,
+  busy
 }) {
+  const [n, setN] = React.useState(null);
   const ph = (photos || []).filter(p => p.crate === crate.id);
   const last = ph[ph.length - 1] || null;
   const exp = (items || []).reduce((t, x) => t + (Number(x.qty) || 1), 0);
   const expected = last && last.expected != null ? Number(last.expected) : exp;
   const short = last && Number(last.count) < expected;
+  if (blind) return (React.createElement("div", {
+      style: {
+        border: '4px dashed #e65100',
+        borderRadius: 16,
+        padding: '10px 12px',
+        background: '#fff8e1',
+        marginTop: 6
+      }
+    }, React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8
+      }
+    }, React.createElement("span", {
+      style: {
+        fontSize: 24,
+        fontWeight: 900,
+        flex: 1,
+        lineHeight: 1.15
+      }
+    }, "\uD83D\uDD12 \uD83D\uDCE6 ", crate.label), crate.site && React.createElement("span", {
+      style: {
+        background: kbSiteColor(crate.site),
+        color: '#fff',
+        borderRadius: 8,
+        padding: '3px 10px',
+        fontWeight: 700
+      }
+    }, crate.site)), React.createElement("div", {
+      style: {
+        fontSize: 17,
+        fontWeight: 800,
+        marginTop: 6
+      }
+    }, "Prends la cagette avec ce num\xE9ro et compte les articles dedans : combien tu en vois ?"), React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        marginTop: 6
+      }
+    }, React.createElement("button", {
+      type: "button",
+      disabled: busy,
+      onClick: () => setN(v => Math.max(0, (v == null ? 0 : v) - 1)),
+      style: {
+        width: 60,
+        height: 60,
+        borderRadius: 12,
+        fontSize: 30,
+        fontWeight: 800,
+        border: '2px solid #c62828',
+        background: '#fff'
+      }
+    }, "\u2212"), React.createElement("b", {
+      style: {
+        flex: 1,
+        textAlign: 'center',
+        fontSize: 36,
+        color: n == null ? '#bdbdbd' : '#1565c0'
+      }
+    }, n == null ? '?' : n), React.createElement("button", {
+      type: "button",
+      disabled: busy,
+      onClick: () => setN(v => (v == null ? 0 : v) + 1),
+      style: {
+        width: 60,
+        height: 60,
+        borderRadius: 12,
+        fontSize: 30,
+        fontWeight: 800,
+        border: '2px solid #2e7d32',
+        background: '#fff'
+      }
+    }, "+")), React.createElement("button", {
+      type: "button",
+      disabled: busy || n == null,
+      onClick: () => onOpen && onOpen(n, expected),
+      style: {
+        width: '100%',
+        minHeight: 60,
+        marginTop: 8,
+        borderRadius: 14,
+        border: 'none',
+        background: n == null ? '#bdbdbd' : '#e65100',
+        color: '#fff',
+        fontSize: 19,
+        fontWeight: 900
+      }
+    }, n == null ? 'Compte les articles' : `📦 Ouvrir la cagette (${n} article${n > 1 ? 's' : ''} vu${n > 1 ? 's' : ''})`))
+  );
+  const pc = prep ? Number(prep.count) : null,
+    prepOff = prep && pc !== expected;
   return React.createElement("div", {
     style: {
       border: '4px solid ' + (short ? '#c62828' : '#e65100'),
@@ -99681,7 +100254,18 @@ function KbCrateHead({
       fontWeight: 900,
       color: '#c62828'
     }
-  }, "\u26A0\uFE0F Il en manque ", expected - Number(last.count), " : v\xE9rifie produit par produit (\u2753 pas trouv\xE9 si absent)"), React.createElement(KbPdpPhotoStrip, {
+  }, "\u26A0\uFE0F Il en manque ", expected - Number(last.count), " : v\xE9rifie produit par produit (\u2753 pas trouv\xE9 si absent)"), prep && React.createElement("div", {
+    style: {
+      fontSize: 16,
+      fontWeight: 800,
+      marginTop: 2,
+      color: prepOff ? '#c62828' : '#2e7d32'
+    }
+  }, "\uD83C\uDFED Pr\xE9pa : ", React.createElement("b", {
+    style: {
+      fontSize: 20
+    }
+  }, pc), " vu", pc > 1 ? 's' : '', " (", prep.by, ")", prepOff ? ` · écart de ${pc - expected > 0 ? '+' : ''}${pc - expected} : vérifie produit par produit` : ' ✓'), React.createElement(KbPdpPhotoStrip, {
     photos: ph
   }));
 }
@@ -101474,7 +102058,7 @@ function ManquantsHistoryPage({
   const [openDay, setOpenDay] = React.useState(null);
   React.useEffect(() => {
     let alive = true;
-    storage.getAll('ca_history').then(arr => {
+    kbCaHistAll().then(arr => {
       if (alive) setDocs(arr || []);
     });
     return () => {
@@ -111730,16 +112314,21 @@ function App() {
         });
       }
     });
-    const u3 = storage.subscribe('consumers_cache', arr => {
-      if (arr.length) {
-        const merged = {};
-        const sorted = arr.sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
-        for (const c of sorted) Object.assign(merged, parseChunk(c));
-        setConsumersByEmail(merged);
-      }
-    });
+    const u3 = () => {};
+    let consRev = null;
     const u4 = storage.subscribe('consumers_meta', arr => {
       if (arr.length) setConsumersMeta(arr[0]);
+      const m = arr[0] || {},
+        rev = m.uploadedAt ? String(m.uploadedAt) + '|' + (m.chunkCount || '') : '';
+      if (rev === consRev) return;
+      consRev = rev;
+      kbCachedColl('consumers_cache', rev, m.chunkCount).then(list => {
+        if (!list || !list.length) return;
+        const merged = {};
+        const sorted = [...list].sort((a, b) => (a.chunkIndex || 0) - (b.chunkIndex || 0));
+        for (const c of sorted) Object.assign(merged, parseChunk(c));
+        setConsumersByEmail(merged);
+      }).catch(e => console.warn('consumers_cache', e));
     });
     const u5 = storage.subscribe(`day_${activeDay()}_closure`, setClosures);
     const u6 = storage.subscribe(`day_${activeDay()}_arrivals`, setArrivalsLog);
