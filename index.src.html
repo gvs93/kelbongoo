@@ -828,7 +828,12 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.32';
+    const APP_VERSION = 'V12.33';
+    // V12.33 — (11/12/2026) 💶 FACTURE : PLUS DE PHOTOS (demande Henry). • Retours PDP (chauffeur) : comptage seul par cagette
+    //   (« ✓ Cagette prise » sans photo), plus de bouton 📷 pour les autres retours ni de « Aucune photo » ; pdp_photos garde le
+    //   comptage SANS image (mail « moins que prévu » inchangé). Écoute pdp_photos limitée aux 4 derniers jours côté Firestore
+    //   (avant : toute la collection, toutes les photos depuis V11.43, sur chaque poste prépa / master / chauffeur).
+    //   • Retrait DLC (distrib) : plus de photo ; 3 cases « j'ai vérifié » ; mails cliente et rr@/hg@ sans pièce jointe.
     // V12.32 — (10/12/2026) 💶 FACTURE (suite) : veille 21h-7h (au lieu de 22h-6h) ; présence = fiches des 36 dernières heures
     //   seulement ; nouvelle version : plus de rechargement des postes que personne ne regarde, contrôle toutes les 5 min.
     // V12.31 — (10/12/2026) 💶 FACTURE FIRESTORE (alerte budget 90 % de 10 € le 10/12) : 64 Go téléchargés + 9,9 M lectures en 10 jours.
@@ -10254,7 +10259,7 @@
 
 
     // ═══ V11.84 — 🧺 RETRAIT DLC PARTIEL d'une commande non récupérée (distrib) ═══
-    //   Produit à DLC du jour (ou pendant la fermeture du lieu) → retiré du panier, photo obligatoire
+    //   Produit à DLC du jour (ou pendant la fermeture du lieu) → retiré du panier (V12.33 : plus de photo, 3 cases « vérifié »)
     //   (nom du produit + DLC + le casier de la cliente avec ses produits dessous), 3 cases à cocher,
     //   → perte « partage équipe », mail gentil à la cliente (Freshdesk, avec la photo) + mail rr@ / hg@.
     function kbDlcPdpLimit(site, today) {
@@ -10293,7 +10298,7 @@
       const rows = all.map((it, i) => ({ it, i, max: Math.max(1, Number(it.qty) || 1), c: sel[i] }));
       const chosen = rows.filter(r => r.c && r.c.q > 0);
       const bad = chosen.filter(r => !kbDlcPdpAllowed(r.c.dlc, f.site, today));
-      const ok = chosen.length && !bad.length && photo && chk.a && chk.b && chk.c && !busy;
+      const ok = chosen.length && !bad.length && chk.a && chk.b && chk.c && !busy; // V12.33 — plus de photo (facture Firestore)
       const since = f.distribDate || f.day || '';
       const nDays = since ? Math.max(0, Math.round((new Date(today + 'T12:00:00') - new Date(since + 'T12:00:00')) / 86400000)) : 0;
       const onPhoto = async e => { const file = e.target.files && e.target.files[0]; if (!file) return; try { setPhoto(await kbCompressPhoto(file, 280000)); } catch (er) { showToast('Photo : ' + er.message); } };
@@ -10302,26 +10307,24 @@
         const by = (session && session.name) || '—', at = Date.now(), id = 'wd_' + at + '_' + Math.random().toString(36).slice(2, 6);
         const list = chosen.map(r => ({ id: r.it.id || '', produit: String(r.it.produit), producteur: String(r.it.producteur || ''), qty: r.c.q, dlc: r.c.dlc, unitPrice: Number(r.it.unitPrice || r.it.price || 0) || 0 }));
         try {
-          // 1) trace + photo (collection du jour, salariés)
-          await storage.setDoc('day_' + today + '_dlcwd', id, { id, followupId: f.id || f.orderId || '', orderId: f.orderId || '', site: f.site || '', client: f.consumer_name || '', items: list, img: photo, by, at, since, nDays }, { replace: true });
+          // 1) trace (collection du jour, salariés) — V12.33 : sans photo
+          await storage.setDoc('day_' + today + '_dlcwd', id, { id, followupId: f.id || f.orderId || '', orderId: f.orderId || '', site: f.site || '', client: f.consumer_name || '', items: list, by, at, since, nDays }, { replace: true });
           // 2) panier : quantités retirées
           const left = all.map((it, i) => { const c = sel[i]; return c && c.q > 0 ? { ...it, qty: Math.max(0, (Number(it.qty) || 1) - c.q) } : it; }).filter(it => (Number(it.qty) || 0) > 0);
           await storage.setDoc('followups', f.id || f.orderId, { items: left, itemsInit: Array.isArray(f.itemsInit) && f.itemsInit.length ? f.itemsInit : all, dlcWithdrawn: [...(f.dlcWithdrawn || []), { wdId: id, items: list, by, at }], updatedBy: by, updatedAt: new Date().toISOString() });
           // 3) pertes : partage équipe, raison DLC
           for (let k = 0; k < list.length; k++) { const x = list[k], lid = 'losswd_' + id + '_' + k;
             await storage.setDoc('losses', lid, { id: lid, productKey: `${x.producteur}|${x.produit}`, producteur: x.producteur, produit: x.produit, destination: 'partage', reason: 'dlc', usingWeight: false, quantity: x.qty, weight: 0, unitPrice: x.unitPrice, totalValue: Math.round(x.unitPrice * x.qty * 100) / 100, dlc: x.dlc, site: f.site || '', remark: `Retrait DLC panier non récupéré · ${f.consumer_name || 'client'} · photo ${id}`, day: today, createdBy: by, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); }
-          const b64 = photo.split(',')[1], att = { dataB64: b64, mimeType: 'image/jpeg', name: 'retrait_dlc_' + today + '.jpg' };
-          const prodTxt = list.map(x => `• ${x.produit}${x.qty > 1 ? ' ×' + x.qty : ''} (DLC ${formatDateShort(x.dlc)})`).join('\n');
-          // 4) mail cliente (Freshdesk) — avec la photo si le serveur l'accepte, sinon sans
+                    const prodTxt = list.map(x => `• ${x.produit}${x.qty > 1 ? ' ×' + x.qty : ''} (DLC ${formatDateShort(x.dlc)})`).join('\n');
+          // 4) mail cliente (Freshdesk) — V12.33 : sans photo
           let mailOk = false;
           if (f.email) {
-            const body = `Bonjour ${f.consumer_name || ''},\n\nNous vous rappelons que votre panier Kelbongoo est à récupérer à ${siteLabel(f.site)} depuis le ${since ? formatDateShort(since) : '—'}, soit ${nDays} jour${nDays > 1 ? 's' : ''}.\n\nPour des raisons sanitaires, nous avons dû retirer le${list.length > 1 ? 's' : ''} produit${list.length > 1 ? 's' : ''} suivant${list.length > 1 ? 's' : ''}, arrivé${list.length > 1 ? 's' : ''} à sa date limite de consommation :\n${prodTxt}\n\nLa photo prise au moment du retrait est jointe à ce message.\n\nLe reste de votre panier vous attend : n'hésitez pas à passer le récupérer lors de la prochaine distribution.\n\nBelle journée,\nL'équipe Kelbongoo`;
+            const body = `Bonjour ${f.consumer_name || ''},\n\nNous vous rappelons que votre panier Kelbongoo est à récupérer à ${siteLabel(f.site)} depuis le ${since ? formatDateShort(since) : '—'}, soit ${nDays} jour${nDays > 1 ? 's' : ''}.\n\nPour des raisons sanitaires, nous avons dû retirer le${list.length > 1 ? 's' : ''} produit${list.length > 1 ? 's' : ''} suivant${list.length > 1 ? 's' : ''}, arrivé${list.length > 1 ? 's' : ''} à sa date limite de consommation :\n${prodTxt}\n\nLe reste de votre panier vous attend : n'hésitez pas à passer le récupérer lors de la prochaine distribution.\n\nBelle journée,\nL'équipe Kelbongoo`;
             const cl = { email: f.email, name: f.consumer_name || '', site: f.site, siteName: siteLabel(f.site), subject: 'Votre panier Kelbongoo à récupérer', body, tag: 'retrait-dlc' };
-            try { const r = await freshdeskPost({ secret: FRESHDESK_SECRET, clients: [{ ...cl, attachment: att }] }); mailOk = !!(r && r.ok && r.success); } catch (_) {}
-            if (!mailOk) { try { const r = await freshdeskPost({ secret: FRESHDESK_SECRET, clients: [{ ...cl, body: body.replace('La photo prise au moment du retrait est jointe à ce message.\n\n', '') }] }); mailOk = !!(r && r.ok && r.success); } catch (_) {} }
+            try { const r = await freshdeskPost({ secret: FRESHDESK_SECRET, clients: [cl] }); mailOk = !!(r && r.ok && r.success); } catch (_) {}
           }
-          // 5) mail interne rr@ + hg@ avec la photo
-          try { await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: PDP_ALERT_EMAILS.join(', '), subject: `🧺 Retrait DLC · ${f.site || ''} · ${f.consumer_name || 'client'} · ${by}`, body: `${by} (${siteLabel(f.site)}) a décidé de retirer, photo à l'appui, car DLC du jour (ou lieu fermé jusqu'à la DLC) :\n${prodTxt}\n\nPanier non récupéré depuis le ${since ? formatDateShort(since) : '—'} (${nDays} j). Produit(s) mis en partage équipe.\nMail cliente : ${f.email ? (mailOk ? 'envoyé' : 'ÉCHEC') : 'pas d\'adresse'}.`, attachment: att }); } catch (_) {}
+          // 5) mail interne rr@ + hg@ (V12.33 : sans photo)
+          try { await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: PDP_ALERT_EMAILS.join(', '), subject: `🧺 Retrait DLC · ${f.site || ''} · ${f.consumer_name || 'client'} · ${by}`, body: `${by} (${siteLabel(f.site)}) a décidé de retirer, car DLC du jour (ou lieu fermé jusqu'à la DLC) :\n${prodTxt}\n\nPanier non récupéré depuis le ${since ? formatDateShort(since) : '—'} (${nDays} j). Produit(s) mis en partage équipe.\nMail cliente : ${f.email ? (mailOk ? 'envoyé' : 'ÉCHEC') : 'pas d\'adresse'}.` }); } catch (_) {}
           await storage.setDoc('day_' + today + '_dlcwd', id, { mailClient: f.email ? (mailOk ? 'ok' : 'echec') : 'sans-email' });
           showToast(`🧺 Retiré : ${list.length} produit${list.length > 1 ? 's' : ''} → partage équipe${f.email ? (mailOk ? ' · mail cliente envoyé' : ' · ⚠️ mail cliente pas parti') : ''}`);
           onClose && onClose();
@@ -10345,19 +10348,11 @@
                 {!okD && <span style={{ color: '#c62828', fontWeight: 800, fontSize: 14 }}>⛔ DLC pas dans la règle : on ne retire pas</span>}
               </div>}
             </div>); })}
-          <div style={{ fontWeight: 800, fontSize: 16, margin: '10px 0 4px' }}>2️⃣ Photo obligatoire</div>
-          <div style={{ fontSize: 14, marginBottom: 6 }}>On doit voir le <b>nom du produit</b>, la <b>DLC</b> et le <b>casier de la cliente</b> avec ses produits en dessous.</div>
-          <label style={{ display: 'block', textAlign: 'center', padding: 14, borderRadius: 14, border: '3px dashed #6a1b9a', background: '#faf5ff', fontSize: 17, fontWeight: 800, color: '#6a1b9a', cursor: 'pointer' }}>
-            📷 {photo ? 'Reprendre la photo' : 'Prendre la photo'}
-            <input type="file" accept="image/*" capture="environment" onChange={onPhoto} style={{ display: 'none' }} />
-          </label>
-          {photo && <img src={photo} alt="photo du retrait" style={{ width: '100%', borderRadius: 12, marginTop: 8 }} />}
-          {photo && <>
-            <div style={{ fontWeight: 800, fontSize: 16, margin: '10px 0 4px' }}>3️⃣ Sur la photo, on voit bien :</div>
-            {[['a', 'le nom du produit'], ['b', 'la DLC'], ['c', 'les produits de la cliente en dessous (son casier)']].map(([k, l]) => (
-              <label key={k} style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 17, padding: '6px 0' }}><input type="checkbox" checked={chk[k]} onChange={e => setChk(o => ({ ...o, [k]: e.target.checked }))} style={{ width: 26, height: 26 }} />{l}</label>))}
-          </>}
-          <button className="btn-primary" disabled={!ok} onClick={save} style={{ width: '100%', minHeight: 60, fontSize: 18, marginTop: 12, background: ok ? '#6a1b9a' : '#bdbdbd' }}>{busy ? '⏳…' : !chosen.length ? 'Choisis un produit' : bad.length ? 'DLC hors règle' : !photo ? 'Photo obligatoire' : !(chk.a && chk.b && chk.c) ? 'Coche les 3 cases' : `🧺 Retirer → partage équipe + mail cliente`}</button>
+          {/* V12.33 — photo retirée (facture Firestore) : 3 vérifications à cocher */}
+          <div style={{ fontWeight: 800, fontSize: 16, margin: '10px 0 4px' }}>2️⃣ J'ai bien vérifié :</div>
+          {[['a', 'le nom du produit'], ['b', 'la DLC'], ['c', "que c'est bien le casier de la cliente"]].map(([k, l]) => (
+            <label key={k} style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 17, padding: '6px 0' }}><input type="checkbox" checked={chk[k]} onChange={e => setChk(o => ({ ...o, [k]: e.target.checked }))} style={{ width: 26, height: 26 }} />{l}</label>))}
+          <button className="btn-primary" disabled={!ok} onClick={save} style={{ width: '100%', minHeight: 60, fontSize: 18, marginTop: 12, background: ok ? '#6a1b9a' : '#bdbdbd' }}>{busy ? '⏳…' : !chosen.length ? 'Choisis un produit' : bad.length ? 'DLC hors règle' : !(chk.a && chk.b && chk.c) ? 'Coche les 3 cases' : `🧺 Retirer → partage équipe + mail cliente`}</button>
         </KbSheet>);
     }
     // V11.07 — MASTER : ouvrir une commande non récupérée / en retour PDP, voir son contenu et décider PAR ARTICLE.
@@ -40095,7 +40090,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <span style={{ flex: 1, minWidth: 0 }}><span style={{ display: 'block', fontSize: 25, fontWeight: 800, lineHeight: 1.15 }}>GPS</span><span style={{ display: 'block', fontSize: 15, fontWeight: 600, opacity: .95, marginTop: 4 }}>Tournée du bureau · 🔓 urgence : tes lieux + meilleur itinéraire</span></span>
           </button>
           <Tile ic="📦" title="À livrer aux boutiques" sub="À prendre à PDP : palettes validées + rolls Kelbongoo" n={enl.raw === undefined ? null : livTodo} color="#1565c0" onClick={() => setView('livraison')} />
-          <Tile ic="↩️" title="Retours PDP" sub="📷 Photo en boutique · 🔍 vérifier · 🏭 déposer à PDP" n={B.ready ? B.driverTodo : null} color="#e65100" onClick={() => setView('retours')} />
+          <Tile ic="↩️" title="Retours PDP" sub="🔢 Compter en boutique · 🔍 vérifier · 🏭 déposer à PDP" n={B.ready ? B.driverTodo : null} color="#e65100" onClick={() => setView('retours')} />
           <Tile ic="🟫" title="Retour palettes EPAL" sub="Compter les palettes vides récupérées en boutique" n={E.raw === undefined ? null : E.dueTotal} color="#5d4037" onClick={() => setView('epal')} />
           {SAP.S && SAP.S.n1 && !kbSapOff(SAP.S) && <Tile ic="🎄" title="Sapins à récupérer" sub="Chez Cruard (MIN de Rungis) → magasins · réception signée" n={kbSapTodo(SAP.S)} color="#c62828" onClick={() => setView('sapins')} />}
           <div style={{ fontSize: 14, color: 'var(--ink-soft)', textAlign: 'center', padding: '4px 10px' }}>Touche une grande carte. Tout ce que tu coches est enregistré tout de suite.</div>
@@ -41690,14 +41685,17 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     }
     function useKbPdpPhotos() {
       const [all, setAll] = React.useState([]);
-      React.useEffect(() => storage.subscribe('pdp_photos', a => setAll((a || []).filter(p => p && p.img && p.day >= addDays(todayKey(), -4)).sort((x, y) => String(x.at).localeCompare(String(y.at))))), []);
+      // V12.33 — FACTURE : plus de photos ; on n'écoute QUE les 4 derniers jours (filtre côté Firestore). Avant : toute la collection,
+      //   avec toutes les photos depuis V11.43 (≤ 260 Ko chacune), retéléchargées par chaque poste prépa / master / chauffeur.
+      React.useEffect(() => storage.subscribeWhere('pdp_photos', 'day', '>=', addDays(todayKey(), -4), a => setAll((a || []).filter(p => p && p.day >= addDays(todayKey(), -4)).sort((x, y) => String(x.at).localeCompare(String(y.at))))), []);
       return all;
     }
     // photos d'un lieu prises depuis « sinceIso » − 3 h (la tournée en cours)
     const kbPdpPhotosFor = (photos, site, sinceIso) => { const t0 = sinceIso ? Date.parse(sinceIso) - 3 * 3600000 : Date.now() - 36 * 3600000; return (photos || []).filter(p => p.site === site && Date.parse(p.at) >= t0); };
-    function KbPdpPhotoStrip({ photos, big, onDel }) {
+    function KbPdpPhotoStrip({ photos: photos0, big, onDel }) {
       const [zoom, setZoom] = React.useState(null);
-      if (!photos || !photos.length) return null;
+      const photos = (photos0 || []).filter(p => p && p.img); // V12.33 — comptages sans photo : rien à afficher
+      if (!photos.length) return null;
       const h = big ? 150 : 74;
       return (
         <>
@@ -41747,8 +41745,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         try { const img = await kbImgPdp(f0); setPic(o => ({ ...o, [c.id]: img })); } catch (e) { showToast('Photo illisible, recommence'); } finally { setBusy(false); }
       };
       const takeCrate = async (s, c) => {
-        const n = cnt[c.id], img = pic[c.id];
-        if (n == null || !img) return;
+        const n = cnt[c.id], img = ''; // V12.33 — plus de photo : le comptage suffit (doc pdp_photos sans image, gardé pour le mail « moins que prévu »)
+        if (n == null) return;
         if (!c.ready && !confirm(`${c.label} n'a pas encore été fermée par la boutique.\nLa prendre quand même ?`)) return;
         setBusy(true);
         try {
@@ -41809,8 +41807,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const delPhoto = async (p) => { if (!confirm('Supprimer cette photo ?')) return; try { await storage.deleteDoc('pdp_photos', p.id); } catch (e) { denied(e); } };
       // ── ✓ pris au lieu ──
       const takeSite = async (s, list) => {
-        const ph = kbPdpPhotosFor(photos, s, null);
-        if (!ph.length && !confirm(`Aucune photo pour ${s}.\nValider quand même « pris » ?`)) return;
+        // V12.33 — plus de photo demandée
         setBusy(true);
         try {
           let restMsg = '';
@@ -41913,7 +41910,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         <div className="stack">
           <div>
             <h1 style={{ margin: 0, fontSize: 28 }}>↩️ Retours PDP</h1>
-            <div style={{ fontSize: 16, color: 'var(--ink-soft)', marginTop: 4 }}>1️⃣ Dans chaque boutique, pour chaque cagette numérotée : <b>compte les articles</b> + <b>📷 photo</b> puis <b>✓ Cagette prise</b>. 2️⃣ Tranquillement : <b>🔍 Vérifier</b> (tout est trouvé par défaut). 3️⃣ Une fois arrivé à PDP et déposé : <b>🏭 Déposé à l'entrepôt</b>.</div>
+            <div style={{ fontSize: 16, color: 'var(--ink-soft)', marginTop: 4 }}>1️⃣ Dans chaque boutique, pour chaque cagette numérotée : <b>compte les articles</b> puis <b>✓ Cagette prise</b>. 2️⃣ Tranquillement : <b>🔍 Vérifier</b> (tout est trouvé par défaut). 3️⃣ Une fois arrivé à PDP et déposé : <b>🏭 Déposé à l'entrepôt</b>.</div>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <StepChip n={nTake} ic="📍" t="Boutiques" c="#e65100" on={step === 'lieux'} onClick={() => setStep('lieux')} />
@@ -41956,7 +41953,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               <div key={s} style={{ border: '3px solid ' + kbSiteColor(s), borderRadius: 18, overflow: 'hidden', background: 'var(--bg-card)' }}>
                 <SiteHead s={s} right={(() => { const nc = cratesOf(list).length, ng = list.filter(x => !isCr(x)).length; return [nc ? nc + ' cagette' + (nc > 1 ? 's' : '') : '', ng ? ng + ' autre' + (ng > 1 ? 's' : '') : ''].filter(Boolean).join(' + ') + ' à prendre'; })()} />
                 <div className="stack" style={{ gap: 8, padding: 10 }}>
-                  {cratesOf(list).map(c => { const n = cnt[c.id], img = pic[c.id], can = n != null && !!img; return (
+                  {cratesOf(list).map(c => { const n = cnt[c.id], can = n != null; return (
                     <div key={c.id} style={{ border: '4px solid ' + (c.ready ? '#e65100' : '#bdbdbd'), borderRadius: 16, padding: '10px 12px', background: c.ready ? '#fff8e1' : '#f5f5f5' }}>
                       <div style={{ fontSize: 24, fontWeight: 900, lineHeight: 1.15 }}>📦 {c.label}</div>
                       {c.client && <div style={{ fontSize: 18, fontWeight: 800, color: '#1565c0' }}>👤 {c.client} · distrib du {formatDateShort(c.distribDate)}</div>}
@@ -41972,22 +41969,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                       </div>
                       {n == null && <button type="button" disabled={busy} onClick={() => setCnt(o => ({ ...o, [c.id]: c.expected }))} style={{ width: '100%', minHeight: 50, marginTop: 6, borderRadius: 12, border: '2px solid #2e7d32', background: '#e8f5e9', color: '#1b5e20', fontSize: 17, fontWeight: 800 }}>✓ J'en vois bien {c.expected}</button>}
                       {n != null && n < c.expected && <div style={{ fontSize: 15, fontWeight: 800, color: '#c62828', marginTop: 4 }}>Il en manque {c.expected - n} → Raimbaud sera prévenu, l'entrepôt vérifie le détail.</div>}
-                      {img ? <div style={{ position: 'relative', marginTop: 8 }}><img src={img} alt="cagette" style={{ width: '100%', maxHeight: 220, objectFit: 'cover', borderRadius: 12 }} /><button type="button" onClick={() => setPic(o => { const k = { ...o }; delete k[c.id]; return k; })} style={{ position: 'absolute', right: 6, top: 6, width: 36, height: 36, borderRadius: 18, border: 'none', background: '#c62828', color: '#fff', fontWeight: 900 }}>×</button></div>
-                        : <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, minHeight: 62, marginTop: 8, borderRadius: 14, border: '3px dashed #1565c0', background: '#e3f2fd', color: '#0d47a1', fontSize: 19, fontWeight: 800, cursor: 'pointer' }}>
-                          📷 Photo de la cagette (obligatoire)
-                          <input type="file" accept="image/*" capture="environment" disabled={busy} style={{ display: 'none' }} onChange={e => { pickCratePhoto(c, e.target.files); e.target.value = ''; }} />
-                        </label>}
+                      {/* V12.33 — photo de la cagette retirée (facture Firestore) */}
                       <button disabled={busy || !can} onClick={() => takeCrate(s, c)} style={{ width: '100%', minHeight: 64, marginTop: 8, borderRadius: 14, border: 'none', background: can ? '#2e7d32' : '#bdbdbd', color: '#fff', fontSize: 20, fontWeight: 900, cursor: can ? 'pointer' : 'default' }}>{busy ? '⏳…' : can ? `✓ Cagette prise (${n} article${n > 1 ? 's' : ''})` : n == null ? 'Compte les articles' : '📷 Prends la photo'}</button>
                     </div>); })}
                   {list.some(x => !isCr(x)) && <>
                   {cratesOf(list).length > 0 && <div style={{ fontSize: 16, fontWeight: 800, marginTop: 4 }}>Autres retours (sans n° de cagette) :</div>}
                   <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>Dans la cagette « Retour PDP » :</div>
                   {list.filter(x => !isCr(x) && !(x.k === 'm' && x.r.kind === 'rolls')).flatMap(itemsOf).map(i => <div key={i.key} style={{ fontSize: 18, fontWeight: 700 }}>• {i.label}{i.qty > 1 ? <span style={{ color: '#c62828' }}> ×{i.qty}</span> : ''} <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-soft)' }}>{i.sub}</span></div>)}
-                  <KbPdpPhotoStrip photos={ph} onDel={delPhoto} />
-                  <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, minHeight: 64, borderRadius: 14, border: '3px dashed #1565c0', background: '#e3f2fd', color: '#0d47a1', fontSize: 20, fontWeight: 800, cursor: 'pointer', margin: 0 }}>
-                    📷 {ph.length ? 'Encore une photo' : 'Prendre une photo'}
-                    <input type="file" accept="image/*" capture="environment" multiple disabled={busy} style={{ display: 'none' }} onChange={e => { addPhoto(s, e.target.files); e.target.value = ''; }} />
-                  </label>
+                  {/* V12.33 — photos retirées */}
                   <button disabled={busy} onClick={() => takeSite(s, list.filter(x => !isCr(x)))} style={{ minHeight: 66, borderRadius: 14, border: 'none', background: '#2e7d32', color: '#fff', fontSize: 21, fontWeight: 800, cursor: 'pointer' }}>✓ J'ai pris le retour de {s}</button>
                   </>}
                 </div>
@@ -41999,7 +41988,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               <div key={s} style={{ border: '3px solid ' + kbSiteColor(s), borderRadius: 18, background: 'var(--bg-card)' }}>
                 <div style={{ position: 'sticky', top: 0, zIndex: 5, background: 'var(--bg-card)', borderRadius: '15px 15px 0 0', overflow: 'hidden', boxShadow: '0 2px 6px rgba(0,0,0,.12)' }}>
                   <SiteHead s={s} right={left ? '✗ ' + left + ' pas trouvé' + (left > 1 ? 's' : '') : '✓ tout trouvé'} />
-                  <div style={{ padding: '6px 10px' }}>{ph.length ? <KbPdpPhotoStrip photos={ph} big /> : <div style={{ fontSize: 15, color: '#c62828', fontWeight: 700 }}>Pas de photo pour ce lieu</div>}</div>
+                  <div style={{ padding: '6px 10px' }}><KbPdpPhotoStrip photos={ph} big /></div>
                 </div>
                 <div className="stack" style={{ gap: 8, padding: 10 }}>
                   <div style={{ fontSize: 15, color: 'var(--ink-soft)', fontWeight: 600 }}>Tout est compté comme <b style={{ color: '#2e7d32' }}>✓ trouvé</b>. Touche <b style={{ color: '#c62828' }}>✗ Pas trouvé</b> seulement pour ce qui manque.</div>
