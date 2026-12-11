@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.34) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.35) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -746,7 +746,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.34';
+const APP_VERSION = 'V12.35';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -2484,6 +2484,9 @@ const KB_ACC_RAW = {
   itemId: it => oid(it.producerproduct_id),
   itemQty: it => Number(it.quantity) || 1
 };
+function kbRienARetirer(o) {
+  return !!o && Array.isArray(o.items) && o.items.length === 0 && (o.removed || []).length > 0;
+}
 function kbIsSolidaire(name) {
   return /panier\s*solidaire/i.test(String(name || '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
 }
@@ -11128,6 +11131,7 @@ function ClientsPage({
     const ids = o._subOrderIds || [o.orderId];
     return ids.length > 0 && ids.every(id => statusMap[id]?.passed);
   };
+  const isRien = o => kbRienARetirer(o) && !(lmAttr.byClient[kbClientKey(o)] || []).length;
   React.useEffect(() => {
     if (!session || session.isMaster || session.role !== 'distrib' || !currentSite) return;
     kbPresence(session, {
@@ -11213,7 +11217,7 @@ function ClientsPage({
     const passed = isPassed(o);
     if (!search.trim()) {
       if (filter === 'passed' && !passed) return false;
-      if (filter === 'not_passed' && passed) return false;
+      if (filter === 'not_passed' && (passed || isRien(o))) return false;
     }
     if (search) {
       if (searchNum) return casierHit(o, searchNum);
@@ -11234,7 +11238,8 @@ function ClientsPage({
   const stats = {
     total: visible.length,
     passed: visible.filter(isPassed).length,
-    notPassed: visible.filter(o => !isPassed(o)).length
+    notPassed: visible.filter(o => !isPassed(o) && !isRien(o)).length,
+    rien: visible.filter(o => !isPassed(o) && isRien(o)).length
   };
   const hideNames = isClosed && !session.isMaster;
   const isV4Data = orders.some(o => Array.isArray(o.items) || Array.isArray(o.casiersFrais) || Array.isArray(o.pains));
@@ -11760,7 +11765,23 @@ function ClientsPage({
   }, "Pass\xE9s (", stats.passed, ")"), React.createElement("div", {
     className: `chip ${filter === 'all' ? 'selected' : ''}`,
     onClick: () => setFilter('all')
-  }, "Tous")), filtered.length === 0 ? React.createElement("div", {
+  }, "Tous")), stats.rien > 0 && filter === 'not_passed' && !search.trim() && React.createElement("div", {
+    onClick: () => setFilter('all'),
+    style: {
+      cursor: 'pointer',
+      border: '2px dashed #9e9e9e',
+      borderRadius: 10,
+      padding: '8px 12px',
+      background: '#f5f5f5',
+      color: '#555',
+      fontSize: 15,
+      fontWeight: 700
+    }
+  }, "\uD83D\uDEAB ", stats.rien, " client", stats.rien > 1 ? 's' : '', " tout en rupture : rien \xE0 retirer, rien d\xE9bit\xE9 (mail \xAB inutile de vous d\xE9placer \xBB d\xE9j\xE0 envoy\xE9). ", React.createElement("span", {
+    style: {
+      color: 'var(--info)'
+    }
+  }, "Voir \u203A")), filtered.length === 0 ? React.createElement("div", {
     className: "empty-state"
   }, React.createElement("div", {
     className: "icon"
@@ -12215,7 +12236,25 @@ function ClientsPage({
         padding: '0 4px'
       } : undefined,
       title: casDupOf(o, c) ? 'Aussi chez ' + casDupOf(o, c).join(', ') + ' : à vérifier avec le client' : undefined
-    }, c)))))), passed ? React.createElement("button", {
+    }, c)))))), !passed && isRien(o) ? React.createElement("div", {
+      style: {
+        textAlign: 'center',
+        borderRadius: 10,
+        padding: '8px 10px',
+        minWidth: 90,
+        border: '2px dashed #9e9e9e',
+        background: '#f5f5f5',
+        color: '#555',
+        fontSize: 13,
+        fontWeight: 800,
+        lineHeight: 1.2
+      }
+    }, "\uD83D\uDEAB Rien \xE0", React.createElement("br", null), "retirer", React.createElement("div", {
+      style: {
+        fontSize: 11,
+        fontWeight: 600
+      }
+    }, "tout en rupture")) : passed ? React.createElement("button", {
       className: "btn-secondary",
       onClick: () => togglePassed(o),
       disabled: isClosed,
@@ -29202,8 +29241,23 @@ function ClosurePage({
     for (const s of statuses) m[s.orderId] = s;
     return m;
   }, [statuses]);
+  const [cloPrep, setCloPrep] = React.useState(null);
+  const [cloFix, setCloFix] = React.useState({});
+  React.useEffect(() => {
+    const u = storage.subscribe(`day_${activeDay()}_prep`, arr => setCloPrep(parsePrepDocs(arr)));
+    return u;
+  }, []);
+  React.useEffect(() => {
+    const u = storage.subscribe(`day_${activeDay()}_distribfix`, arr => setCloFix(parseDistribFix(arr)));
+    return u;
+  }, []);
   const visible = orders.filter(o => o.site === currentSite);
-  const notPassed = visible.filter(o => !statusMap[o.orderId]?.passed);
+  const rienIds = React.useMemo(() => new Set(cloPrep ? visible.map(o => applyPrepToOrder(o, {
+    ...cloPrep,
+    overrides: cloFix
+  })).filter(kbRienARetirer).map(o => o.orderId) : []), [orders, currentSite, cloPrep, cloFix]);
+  const rien = visible.filter(o => rienIds.has(o.orderId) && !statusMap[o.orderId]?.passed);
+  const notPassed = visible.filter(o => !statusMap[o.orderId]?.passed && !rienIds.has(o.orderId));
   const passed = visible.filter(o => statusMap[o.orderId]?.passed);
   const handleCloseDay = async () => {
     const whoName = await kbConfirmWho(session, 'Clôturer la distribution');
@@ -29247,7 +29301,8 @@ function ClosurePage({
         closedBy: session.name,
         closedAt: new Date().toISOString(),
         notPassedCount: notPassed.length,
-        passedCount: passed.length
+        passedCount: passed.length,
+        ruptureTotaleCount: rien.length
       });
       setConfirming(false);
       showToast(`✓ Journée clôturée pour ${currentSite}`);
@@ -29399,7 +29454,16 @@ function ClosurePage({
     }
   }, notPassed.length), React.createElement("div", {
     className: "stat-label"
-  }, "Non r\xE9cup."))), notPassed.length > 0 && React.createElement("div", {
+  }, "Non r\xE9cup."))), rien.length > 0 && React.createElement("div", {
+    style: {
+      border: '2px dashed #9e9e9e',
+      borderRadius: 10,
+      padding: '8px 12px',
+      background: '#f5f5f5',
+      color: '#555',
+      fontSize: 14
+    }
+  }, "\uD83D\uDEAB ", React.createElement("b", null, rien.length, " commande", rien.length > 1 ? 's' : '', " enti\xE8rement en rupture"), " (", rien.map(displayName).join(', '), ") : rien \xE0 retirer, rien d\xE9bit\xE9, mail d\xE9j\xE0 envoy\xE9. ", React.createElement("b", null, "Pas mise", rien.length > 1 ? 's' : '', " en non r\xE9cup\xE9r\xE9e.")), notPassed.length > 0 && React.createElement("div", {
     className: "card"
   }, React.createElement("h3", {
     style: {
@@ -29420,7 +29484,7 @@ function ClosurePage({
   }, displayName(o), " ", o.hasPhone ? '📞' : '✉️')))), !confirming ? React.createElement("button", {
     className: "btn-warn btn-lg btn-block",
     onClick: () => setConfirming(true),
-    disabled: visible.length === 0
+    disabled: visible.length === 0 || !cloPrep
   }, "\uD83D\uDD12 Cl\xF4turer la journ\xE9e") : React.createElement("div", {
     className: "card",
     style: {
