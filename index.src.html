@@ -830,7 +830,18 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.39';
+    const APP_VERSION = 'V12.40';
+    // V12.40 — (15/12/2026) ✏️ MODIFIER UNE DLC DÉJÀ NOTÉE (demande Henry : « je ne trouve plus où on modifie les DLC », et la modif doit
+    //   être reliée au reste). Master › Chiffres › ♻️ Pertes ROB & DLC › 📅 DLC : bouton ✏️ sur chaque ligne avec un produit (calendrier)
+    //   et dans « ⚠️ À risque ». Fenêtre : qui l'a notée, statut, nouvelle DLC, raison, « ce qui va changer » avant d'enregistrer.
+    //   Tout est corrigé ensemble (kbDlcEditApply) : DLC notée à l'inventaire (inventory_dlc → réouverture de l'inventaire), lot suivi
+    //   (dlc_watch → « À retirer » recalculé tout de suite sur les tablettes ; lot d'inventaire en rayon ré-identifié dlcw_inv_<produit>_<DLC>,
+    //   fusionné si le même produit avec cette DLC est déjà suivi), retour PDP (pdp_returns), perte (losses, si pas encore archivée),
+    //   BL Robespierre (ligne rouge « DLC le jour de la navette » ajoutée ou retirée), feuille « DLC retirées » du jour du retrait réécrite,
+    //   mail « DLC du jour » renvoyé « MIS À JOUR » à la clôture si le retrait est du jour. DLC notée à l'inventaire sans suivi (longue)
+    //   et nouvelle DLC ≤ 14 j → suivi créé. Un retrait déjà fait n'est PAS annulé (avertissement + « Annuler » dans Prépa › DLC).
+    //   Trace : dlcEdits [{at, by, from, to, why}] sur chaque document + événement « ✏️ DLC modifiée » (calendrier, export Excel).
+    //   Inventaire : resaisir une DLC déjà traitée pour ce produit / cet inventaire ne la remet plus dans « À retirer ».
     // V12.39 — (11/12/2026) CLIENT RENOMMÉ ENTRE DEUX CHARGEMENTS (DOM 12/12, Ronan Chartrain : « (client inconnu) » à 7h, cartons 1-2,
     //   vrai nom à 10h05 → l'appli l'a pris pour un autre client, cartons 26-27, commande refaite) : au chargement, même n° de
     //   commande + nom différent → cartons/casiers (cs|), produits posés (st|, pc|), poids (pd|), remises (rc|), réservations (cn|)
@@ -13438,6 +13449,11 @@
         // Créer une entrée dlc_watch
         let id = `dlcw_inv_${productId}_${dlcDate}`;
         const now = new Date().toISOString();
+        // V12.40 — lot de CET inventaire, même produit, même DLC, déjà traité (ex. DLC corrigée par le Master) : ne pas le remettre « à retirer »
+        try {
+          const done = (await storage.getAll('dlc_watch') || []).find(w => w && w.fromInventory && String(w.productId || '') === String(productId) && w.invDay === invDate && w.dlc === dlcDate && w.status && w.status !== 'watch');
+          if (done) { showToast(`✅ DLC notée · ${p?.name || 'ce produit'} (DLC ${dlcDate.slice(8,10)}/${dlcDate.slice(5,7)}) déjà traité${done.resolvedBy ? ' par ' + done.resolvedBy : ''}`); return; }
+        } catch (e) {}
         // V12.11 — même produit + même DLC DÉJÀ TRAITÉ (retiré, écoulé…) : ne jamais le remettre « à retirer ».
         //   Traité aujourd'hui → rien à faire. Traité un autre jour et revu en rayon → nouvelle ligne (l'ancienne garde son historique).
         try {
@@ -35012,6 +35028,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       fini: { ic: '🏁', l: 'Liste du matin terminée', c: '#555' },
       recap: { ic: '✉️', l: 'Récap DLC envoyé', c: '#555' },
       perte: { ic: '💶', l: 'Perte enregistrée', c: '#c62828' },
+      modif: { ic: '✏️', l: 'DLC modifiée', c: '#ad1457' }, // V12.40
     };
     const kbPad2 = (n) => String(n).padStart(2, '0');
     function kbLocalDay(iso) { if (!iso) return ''; const d = new Date(iso); if (isNaN(d)) return ''; return `${d.getFullYear()}-${kbPad2(d.getMonth() + 1)}-${kbPad2(d.getDate())}`; }
@@ -35044,7 +35061,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const seen = new Set(); const allLosses = [];
       const addL = (l) => { if (!l) return; const k = l.id || `${l.day}|${l.produit}|${l.quantity}|${l.createdAt}`; if (seen.has(k)) return; seen.add(k); allLosses.push(l); };
       (losses || []).forEach(addL);
-      (arch || []).forEach(a => { let it = []; try { it = JSON.parse(a.losses || '[]'); } catch (_) {} it.forEach(addL); });
+      (arch || []).forEach(a => { let it = []; try { it = JSON.parse(a.losses || '[]'); } catch (_) {} it.forEach(x => addL(x && { ...x, _arch: true })); }); // V12.40 — _arch : perte archivée (non modifiable)
       return { lots, mornings, inv: (invDlc || []).filter(Boolean), losses: allLosses };
     }
     // Journal d'événements (une ligne = une action datée)
@@ -35082,7 +35099,195 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         ev.push({ t: 'perte', at, day: kbLocalDay(at) || l.day, produit: l.produit || l.productName, producteur: l.producteur, dlc: l.dlc, qty: l.quantity || l.qty, by: l.createdBy, value: Number(l.totalValue) || 0, site: l.site || '',
           detail: `${({ pribon: 'ROB', partage: 'partage', jete: 'jeté' })[l.destination] || l.destination || ''}${String(l.id || '').startsWith('lossret_') ? ' · retour PDP' : ''}`, ref: l.id });
       });
+      // V12.40 — corrections de DLC (une seule ligne par correction, même si elle est notée sur plusieurs documents)
+      const seenEd = new Set();
+      const addEd = (x, ref) => (x.dlcEdits || []).forEach(m => {
+        const k = `${m.at}|${m.from}|${m.to}`; if (!m.at || seenEd.has(k)) return; seenEd.add(k);
+        ev.push({ t: 'modif', at: m.at, day: kbLocalDay(m.at), produit: x.produit || x.productName, producteur: x.producteur, productId: x.productId, dlc: m.to, qty: '', by: m.by,
+          detail: `DLC ${m.from ? formatDateShort(m.from) : '?'} → ${formatDateShort(m.to)}${m.why ? ' · ' + m.why : ''}`, ref });
+      });
+      raw.lots.forEach(w => addEd(w, w.id)); raw.inv.forEach(d => addEd(d, `inv:${d.invDate}|${d.productId}`)); raw.losses.forEach(l => addEd(l, l.id));
       return ev.filter(e => kbIsDay(e.day)).sort((a, b) => String(a.at).localeCompare(String(b.at)));
+    }
+    // ============================================================
+    // V12.40 — ✏️ MODIFIER UNE DLC DÉJÀ NOTÉE (Master) — tout ce qui dépend de la DLC est corrigé ensemble.
+    // ============================================================
+    const kbDlcEdFmt = (d) => kbDlcValid(d) ? `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}` : (d || '?');
+    // Retrouve les documents liés à une ligne du calendrier (ou à un lot) : DLC d'inventaire, lot suivi, perte
+    function kbDlcEditChain(raw, src) {
+      let inv = null, lot = null, loss = null;
+      const ref = String((src && src.ref) || '');
+      const lotOk = (w) => !w.status || w.status === 'watch' ? 2 : 1;
+      if (src && src._lot) lot = src._lot;
+      else if (ref.startsWith('inv:')) {
+        const [d, pid] = ref.slice(4).split('|');
+        inv = raw.inv.find(x => x.invDate === d && String(x.productId) === pid) || null;
+        const c = raw.lots.filter(w => w.fromInventory && w.invDay === d && String(w.productId || '') === pid && (!inv || w.dlc === inv.dlc));
+        lot = c.sort((a, b) => lotOk(b) - lotOk(a))[0] || null;
+      } else if (ref) {
+        lot = raw.lots.find(w => w.id === ref) || null;
+        if (!lot) {
+          loss = raw.losses.find(l => l.id === ref) || null;
+          if (loss) lot = raw.lots.find(w => w.lossId === loss.id) || (ref.startsWith('lossret_') ? raw.lots.find(w => w.id === 'pdpret_' + ref.slice(8)) : null) || null;
+        }
+      }
+      if (lot && !inv && lot.fromInventory) inv = raw.inv.find(x => x.invDate === lot.invDay && String(x.productId) === String(lot.productId || '') && x.dlc === lot.dlc) || null;
+      if (lot && !loss) {
+        if (lot.lossId) loss = raw.losses.find(l => l.id === lot.lossId) || { id: lot.lossId, _missing: true };
+        else if (String(lot.id).startsWith('pdpret_')) loss = raw.losses.find(l => l.id === 'lossret_' + String(lot.id).slice(7)) || null;
+      }
+      const base = lot || inv || loss;
+      if (!base) return null;
+      return { inv, lot, loss, dlc: (lot && lot.dlc) || (inv && inv.dlc) || (loss && loss.dlc) || '', produit: base.produit || base.productName || '', producteur: base.producteur || '', productId: String(base.productId || '') };
+    }
+    // Ce que la nouvelle DLC va changer (affiché AVANT d'enregistrer)
+    function kbDlcEditPreview(ch, nd) {
+      const out = []; const today = todayKey();
+      if (!kbDlcValid(nd) || nd === ch.dlc) return out;
+      if (ch.inv) out.push({ c: '#1565c0', t: `📝 Inventaire du ${formatDateShort(ch.inv.invDate)} : la DLC notée par ${ch.inv.by || '?'} devient ${kbDlcEdFmt(nd)}.` });
+      const w = ch.lot;
+      if (w && (!w.status || w.status === 'watch')) {
+        let was = false, now = false; try { was = kbDlcToRemove(w, today); now = kbDlcToRemove({ ...w, dlc: nd }, today); } catch (_) {}
+        out.push(now ? { c: '#c62828', t: `🧹 Le lot passe dans « À retirer » maintenant (Prépa › DLC).` }
+          : was ? { c: '#2e7d32', t: `✅ Le lot sort de « À retirer » : il reste en rayon, suivi jusqu'à sa nouvelle DLC.` }
+          : { c: '#1565c0', t: `👀 Le lot reste suivi en rayon ; il passera dans « À retirer » le moment venu.` });
+      } else if (w) {
+        out.push({ c: '#8d6e63', t: `⚠️ Déjà traité le ${w.retirerDay ? formatDateShort(w.retirerDay) : '?'} par ${w.resolvedBy || '?'} (${kbDlcIssue(w)}) : le retrait n'est PAS annulé, seule la DLC est corrigée partout.` });
+        if ((w.status === 'rob' || w.status === 'perte') && w.retirerDay) {
+          let need = true; try { need = kbDlcToRemove({ ...w, dlc: nd }, w.retirerDay); } catch (_) {}
+          if (!need) out.push({ c: '#c62828', t: `↩️ Avec cette DLC, il n'aurait pas fallu le retirer${w.retirerDay === today ? ' : si le produit est encore là, Prépa › DLC › « Traités aujourd\'hui » › Annuler, puis remets-le en rayon' : ''}.` });
+          out.push({ c: '#6e4a9c', t: `📄 Feuille « DLC retirées » du ${formatDateShort(w.retirerDay)} réécrite${w.retirerDay === today ? ' ; le mail DLC du jour repartira « mis à jour » à la clôture' : ''}.` });
+        }
+      } else if (ch.inv && nd >= today && dlcDaysLeft(nd, ch.inv.invDate) <= 14) {
+        out.push({ c: '#c62828', t: `👀 DLC courte : un suivi est créé (×${ch.inv.qty || 1}), il apparaîtra dans « À retirer » au bon moment.` });
+      }
+      const l = ch.loss;
+      if (l && (l._missing || l._arch)) out.push({ c: '#8d6e63', t: `💶 Perte déjà archivée (rapport de la semaine envoyé) : elle garde l'ancienne DLC.` });
+      else if (l) {
+        out.push({ c: '#c62828', t: `💶 Perte ${({ pribon: 'ROB', partage: 'partage équipe', jete: 'jetée' })[l.destination] || ''} ×${l.quantity || l.qty || '?'} : DLC corrigée.` });
+        if (l.destination === 'pribon' && kbDlcValid(l.robSentDate)) {
+          const was = kbDlcValid(l.dlc) && l.dlc <= l.robSentDate, now = nd <= l.robSentDate;
+          if (was !== now) out.push({ c: '#6e4a9c', t: now ? `🔴 BL Robespierre (navette du ${formatDateShort(l.robSentDate)}) : ligne rouge « DLC le jour de la navette, −50 % » ajoutée.` : `🔴 BL Robespierre (navette du ${formatDateShort(l.robSentDate)}) : ligne rouge « DLC du jour » retirée.` });
+        }
+      }
+      return out;
+    }
+    async function kbDlcEditApply(ch, nd, by, why) {
+      const now = new Date().toISOString(); const today = todayKey();
+      const ed = { at: now, by: by || '', from: ch.dlc || '', to: nd, why: String(why || '').slice(0, 200) };
+      const hist = (x) => [...((x && x.dlcEdits) || []), ed].slice(-20);
+      const notes = [];
+      // 1) DLC notée à l'inventaire
+      if (ch.inv) await storage.setDoc('inventory_dlc', kbInvDlcId(ch.inv.invDate, ch.inv.productId), { dlc: nd, dlcEdits: hist(ch.inv) });
+      // 2) lot suivi
+      let w = ch.lot;
+      if (w) {
+        const open = !w.status || w.status === 'watch';
+        const pid = String(w.productId || '');
+        if (open && w.fromInventory && pid && String(w.id).startsWith('dlcw_inv_')) {
+          // même identifiant que l'inventaire (dlcw_inv_<produit>_<DLC>) : une réouverture de l'inventaire ne crée pas de doublon
+          let nid = `dlcw_inv_${pid}_${nd}`;
+          const ex = nid !== w.id ? await storage.getDoc('dlc_watch', nid).catch(() => null) : null;
+          if (ex && (!ex.status || ex.status === 'watch')) {
+            const q = (Number(ex.qty) || 0) + (Number(w.qty) || 0), qi = (Number(ex.qtyInit || ex.qty) || 0) + (Number(w.qtyInit || w.qty) || 0);
+            await storage.setDoc('dlc_watch', nid, { qty: q, qtyInit: qi, dlcEdits: [...(ex.dlcEdits || []), ...(w.dlcEdits || []), ed].slice(-20), mergedFrom: [...(ex.mergedFrom || []), w.id] });
+            await storage.deleteDoc('dlc_watch', w.id);
+            notes.push('fusionné avec le lot déjà suivi à cette DLC');
+          } else {
+            if (ex) nid = `${nid}_e${Date.now().toString(36)}`;
+            if (nid !== w.id) {
+              const { _ts, ...rest } = w;
+              await storage.setDoc('dlc_watch', nid, { ...rest, id: nid, dlc: nd, dlcEdits: hist(w), renamedFrom: w.id }, { replace: true });
+              await storage.deleteDoc('dlc_watch', w.id);
+            } else await storage.setDoc('dlc_watch', w.id, { dlc: nd, dlcEdits: hist(w) });
+          }
+        } else {
+          await storage.setDoc('dlc_watch', w.id, { dlc: nd, dlcEdits: hist(w) });
+        }
+        if (String(w.id).startsWith('pdpret_')) {
+          const r = await storage.getDoc('pdp_returns', w.id).catch(() => null);
+          if (r) await storage.setDoc('pdp_returns', w.id, { dlc: nd, dlcEdits: hist(r) });
+        }
+      } else if (ch.inv && nd >= today && dlcDaysLeft(nd, ch.inv.invDate) <= 14 && ch.productId) {
+        // DLC longue devenue courte : suivi créé comme à l'inventaire
+        const nid = `dlcw_inv_${ch.productId}_${nd}`;
+        const ex = await storage.getDoc('dlc_watch', nid).catch(() => null);
+        if (!ex) {
+          const q = Number(ch.inv.qty) || 1;
+          await storage.setDoc('dlc_watch', nid, { produit: ch.produit, producteur: ch.producteur, productId: ch.productId, dlc: nd, qty: q, qtyInit: q, invDay: ch.inv.invDate, domShort: false,
+            status: 'watch', createdBy: ch.inv.by || by || '', createdAt: ch.inv.at || now, lastCheckAt: now, lastCheckBy: by || '', fromInventory: true, dlcEdits: [ed] });
+          notes.push('suivi créé');
+        }
+      }
+      // 3) perte (si pas archivée) + BL Robespierre
+      const l = ch.loss;
+      if (l && l.id) {
+        const cur = await storage.getDoc('losses', l.id).catch(() => null);
+        if (cur) {
+          await storage.setDoc('losses', l.id, { dlc: nd, dlcEdits: hist(cur), updatedAt: now });
+          if (cur.destination === 'pribon' && kbDlcValid(cur.robSentDate))
+            kbRobDlcJourSync(l.id, { p: kbProdName(cur.produit || ''), s: cur.producteur || '', q: Number(cur.quantity) || 0, dlc: nd, nav: cur.robSentDate, by: cur.createdBy || by || '', src: l.id.startsWith('lossret_') ? 'retour' : 'dlc' });
+        } else notes.push('perte archivée non modifiée');
+      }
+      // 4) feuille « DLC retirées » du jour du retrait
+      if (w && w.status && w.status !== 'watch' && kbIsDay(w.retirerDay)) {
+        try {
+          const arr = await storage.getAll('dlc_watch').catch(() => []);
+          const done = (arr || []).filter(x => !String(x.id || '').startsWith('_') && x.retirerDay === w.retirerDay && x.status && x.status !== 'watch');
+          const sh = await kbDlcSheetWrite(w.retirerDay, done, by);
+          notes.push(sh.ok ? 'feuille DLC retirées réécrite' : 'feuille DLC retirées non réécrite (' + sh.error + ')');
+        } catch (e) { notes.push('feuille DLC retirées non réécrite'); }
+      }
+      return notes;
+    }
+    function KbDlcEditSheet({ ch, session, onClose, onDone }) {
+      const showToast = React.useContext(ToastContext);
+      const [nd, setNd] = React.useState(ch.dlc && kbDlcValid(ch.dlc) ? ch.dlc : '');
+      const [why, setWhy] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+      const prev = React.useMemo(() => kbDlcEditPreview(ch, nd), [ch, nd]);
+      const days = kbDlcValid(nd) ? dlcDaysLeft(nd, todayKey()) : null;
+      const w = ch.lot, inv = ch.inv;
+      const hist = [...((w && w.dlcEdits) || []), ...((inv && inv.dlcEdits) || [])].filter((m, i, a) => a.findIndex(x => x.at === m.at) === i).sort((a, b) => String(a.at).localeCompare(String(b.at)));
+      const save = async () => {
+        if (!kbDlcValid(nd)) { showToast('Choisis la nouvelle DLC'); return; }
+        if (nd === ch.dlc) { showToast('C\'est déjà cette DLC'); return; }
+        if (days > 60 && !confirm(`DLC le ${kbDlcEdFmt(nd)} (dans ${days} jours) : c'est bien la bonne année ?`)) return;
+        setBusy(true);
+        try {
+          const notes = await kbDlcEditApply(ch, nd, session.name, why);
+          showToast(`✏️ DLC ${kbProdName(ch.produit)} : ${kbDlcEdFmt(ch.dlc)} → ${kbDlcEdFmt(nd)}${notes.length ? ' · ' + notes.join(' · ') : ''}`);
+          onDone && onDone(); onClose();
+        } catch (e) { showToast('Erreur : ' + (e.message || e)); } finally { setBusy(false); }
+      };
+      const by = (w && w.createdBy) || (inv && inv.by) || (ch.loss && ch.loss.createdBy) || '?';
+      const at = (w && w.createdAt) || (inv && inv.at) || (ch.loss && ch.loss.createdAt) || '';
+      return (
+        <KbSheet title={'✏️ Modifier la DLC — ' + kbProdName(ch.produit)} onClose={onClose}>
+          <div style={{ fontSize: 14, color: 'var(--ink-soft)' }}>{ch.producteur || ''}{w ? ` · ${kbDlcSourceLabel(w)}` : inv ? ' · Inventaire' : ' · Perte'}{(w && w.invDay) || (inv && inv.invDate) ? ` du ${formatDateShort((w && w.invDay) || inv.invDate)}` : ''}</div>
+          <div style={{ fontSize: 14, marginTop: 2 }}>Notée par <b>{by}</b>{at ? ` le ${new Date(at).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}` : ''}{w ? <> · statut : <b>{kbDlcIssue(w)}</b></> : null}{w && (w.qty || w.qtyInit) ? ` · ×${w.qty || w.qtyInit}` : ''}</div>
+          <div style={{ fontSize: 18, fontWeight: 700, margin: '12px 0 6px' }}>DLC actuelle : <span style={{ color: '#c62828' }}>{kbDlcEdFmt(ch.dlc)}</span></div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 16, fontWeight: 700 }}>Nouvelle DLC :</span>
+            <input type="date" value={nd} onChange={e => setNd(e.target.value)} style={{ fontSize: 18, padding: '8px 10px', borderRadius: 10, flex: '1 1 160px', minWidth: 0 }} />
+            {days !== null && <span style={{ fontWeight: 800, color: days <= 0 ? 'var(--danger)' : days <= 3 ? 'var(--warn)' : 'var(--accent)' }}>{days < 0 ? 'dépassée' : days === 0 ? 'aujourd\'hui' : `dans ${days} j`}</span>}
+          </div>
+          <input type="text" placeholder="Raison (facultatif) : ex. erreur de saisie, mauvais lot…" value={why} onChange={e => setWhy(e.target.value)} style={{ width: '100%', marginTop: 8, fontSize: 14, padding: '8px 10px', borderRadius: 10, boxSizing: 'border-box' }} />
+          {prev.length > 0 && (
+            <div style={{ marginTop: 12, padding: '10px 12px', borderRadius: 12, background: 'var(--bg-muted)' }}>
+              <div style={{ fontSize: 14, fontWeight: 700, marginBottom: 4 }}>Ce qui va changer :</div>
+              {prev.map((x, i) => <div key={i} style={{ fontSize: 13, color: x.c, fontWeight: 600, padding: '2px 0' }}>{x.t}</div>)}
+            </div>
+          )}
+          {hist.length > 0 && (
+            <div style={{ marginTop: 10, fontSize: 12, color: 'var(--ink-mute)' }}>Déjà modifiée : {hist.map(m => `${kbDlcEdFmt(m.from)} → ${kbDlcEdFmt(m.to)} par ${m.by || '?'} le ${new Date(m.at).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit' })}`).join(' · ')}</div>
+          )}
+          <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+            <button className="btn-ghost" onClick={onClose}>Annuler</button>
+            <button className="btn-primary" disabled={busy || !kbDlcValid(nd) || nd === ch.dlc} onClick={save} style={{ flex: 1, fontSize: 17, padding: '12px' }}>{busy ? 'Enregistrement…' : '✅ Enregistrer la nouvelle DLC'}</button>
+          </div>
+        </KbSheet>
+      );
     }
     // Fabrique le classeur Excel pour la période [from, to] (jours inclus)
     function kbExportDlcPertesXlsx(raw, from, to, who) {
@@ -35119,6 +35324,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           'Prix achat unitaire €': l ? num(l.unitPrice) : '', 'Valeur perte € (finale)': l ? num(l.totalValue) : '',
           'Remis en rayon (qté)': w.corrAt ? num(w.corrQty || 0) : '', 'Remis le': kbLocalDay(w.corrAt), 'Remis à': kbLocalHm(w.corrAt), 'Remis par': s(w.corrBy), 'Note correction': s(w.corrNote),
           'À risque aujourd\'hui': risk, [`Jours avant DLC à la prochaine distrib (${nd})`]: open ? jAvant(w.dlc, nd) : '',
+          'DLC modifiée (avant → après, par)': (w.dlcEdits || []).map(m => `${m.from || '?'} → ${m.to} (${m.by || '?'}, ${kbLocalDay(m.at)})`).join(' ; '), // V12.40
         };
       });
       const invRows = raw.inv.filter(d => inP(d.invDate)).sort((a, b) => String(a.invDate).localeCompare(String(b.invDate)) || String(a.produit).localeCompare(String(b.produit))).map(d => ({
@@ -35233,13 +35439,20 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       );
     }
     // Vue DLC dans le calendrier des pertes (même calendrier, même jour sélectionné)
-    function KbDlcCalView({ mode, calMonth, setCalMonth, calDay, setCalDay }) {
+    function KbDlcCalView({ mode, calMonth, setCalMonth, calDay, setCalDay, session }) {
       useKbDlcRules();
       const [raw, setRaw] = React.useState(null);
       const [err, setErr] = React.useState('');
+      const [edit, setEdit] = React.useState(null); // V12.40 — chaîne de documents de la DLC à modifier
+      const reloadRef = React.useRef(null);
+      const canEdit = !!(session && (session.isMaster || session._masterView));
+      const askEdit = (src) => { const ch = raw && kbDlcEditChain(raw, src); if (ch) setEdit(ch); };
+      const EditBtn = ({ src }) => canEdit ? <button title="Modifier la DLC" onClick={() => askEdit(src)} style={{ border: '1px solid var(--line)', background: 'var(--bg-card)', borderRadius: 8, padding: '2px 8px', fontSize: 13, cursor: 'pointer', marginLeft: 6 }}>✏️</button> : null;
+      const editSheet = edit ? <KbDlcEditSheet ch={edit} session={session} onClose={() => setEdit(null)} onDone={() => reloadRef.current && reloadRef.current()} /> : null;
       React.useEffect(() => {
         let alive = true; let t = null;
         const load = () => kbLoadDlcPertesRaw().then(r => { if (alive) { setRaw(r); setErr(''); } }).catch(e => { if (alive) setErr(e.message || String(e)); });
+        reloadRef.current = load;
         load();
         // relecture discrète toutes les 2 min (pas d'écoute permanente sur 4 collections)
         t = setInterval(load, 120000);
@@ -35261,7 +35474,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           {risk.slice(0, 40).map(({ w, r, j }) => (
             <div key={w.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13, padding: '5px 0', borderBottom: '1px solid var(--line)' }}>
               <span style={{ minWidth: 0 }}><b>{kbProdName(w.produit)}</b> ×{w.qty || w.qtyInit || '?'}<span style={{ color: 'var(--ink-mute)', fontSize: 11 }}> · {w.producteur || ''} · noté par {w.createdBy || '?'}{w.invDay ? ` (inv. ${formatDateShort(w.invDay)})` : ''}</span></span>
-              <span style={{ whiteSpace: 'nowrap', fontWeight: 700, color: r ? '#c62828' : '#ef6c00' }}>DLC {formatDateShort(w.dlc)}{r ? ' · à retirer' : ''}</span>
+              <span style={{ whiteSpace: 'nowrap', fontWeight: 700, color: r ? '#c62828' : '#ef6c00' }}>DLC {formatDateShort(w.dlc)}{r ? ' · à retirer' : ''}<EditBtn src={{ _lot: w }} /></span>
             </div>
           ))}
         </div>
@@ -35271,6 +35484,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         const ks = Object.keys(wk).sort().reverse(); const max = Math.max(1, ...ks.map(k => wk[k].ret + wk[k].ok));
         return (<>
           {renderRisk()}
+          {editSheet}
           <div className="card" style={{ padding: '8px 10px' }}>
             {ks.length === 0 && <p style={{ margin: 0 }}>Aucun événement DLC.</p>}
             {ks.map(k => { const w = wk[k]; return (
@@ -35332,10 +35546,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div><span style={{ color: E.c, fontWeight: 700 }}>{E.ic} {E.l}</span>{e.produit ? <> · <b>{kbProdName(e.produit)}</b></> : null}{e.qty ? ` ×${e.qty}` : ''}</div>
                 <div style={{ fontSize: 11, color: 'var(--ink-mute)', marginTop: 2 }}>👤 {e.by || '?'}{e.producteur ? ` · ${e.producteur}` : ''}{e.dlc ? ` · DLC ${formatDateShort(e.dlc)}` : ''}{e.detail ? ` · ${e.detail}` : ''}</div>
               </div>
-              <div style={{ textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{e.value ? (Number(e.value).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €') : ''}</div>
+              <div style={{ textAlign: 'right', whiteSpace: 'nowrap', fontWeight: 700 }}>{e.value ? (Number(e.value).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €') : ''}{e.produit && e.ref && (e.dlc || raw.lots.some(w => w.id === e.ref)) ? <EditBtn src={e} /> : null}</div>
             </div>); })}
         </div>
         {renderRisk()}
+        {editSheet}
       </>);
     }
 
@@ -35418,7 +35633,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <button className={mode === 'cal' ? 'active' : ''} onClick={() => setMode('cal')}>📅 Calendrier</button>
             <button className={mode === 'sem' ? 'active' : ''} onClick={() => setMode('sem')}>📊 Par semaine</button>
           </div>
-          {what === 'dlc' && <KbDlcCalView mode={mode} calMonth={calMonth} setCalMonth={setCalMonth} calDay={calDay} setCalDay={setCalDay} />}
+          {what === 'dlc' && <KbDlcCalView mode={mode} calMonth={calMonth} setCalMonth={setCalMonth} calDay={calDay} setCalDay={setCalDay} session={session} />}
           {what !== 'dlc' && mode === 'cal' && (() => {
             const [Y, M] = calMonth.split('-').map(Number);
             const first = `${calMonth}-01`;
@@ -45247,7 +45462,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const m = all.find(x => x.id === kbMorningId(day)) || {};
       const done = all.filter(x => !String(x.id || '').startsWith('_') && x.retirerDay === day && x.status && x.status !== 'watch');
       if (!done.length) return { ok: false, skip: true, error: 'rien de traité aujourd’hui' };
-      const sig = done.map(i => i.id + ':' + i.status + ':' + (i.qtyRetired || 0)).sort().join(',');
+      const sig = done.map(i => i.id + ':' + i.status + ':' + (i.qtyRetired || 0) + ((i.dlcEdits || []).length ? ':' + i.dlc : '')).sort().join(','); // V12.40 — DLC corrigée = mail « mis à jour »
       if (!force && m.dayMailAt && m.dayMailSig === sig) return { ok: true, skip: true };
       // V12.14 — déjà envoyé ce matin mais une correction a changé les chiffres → UN mail « MIS À JOUR — remplace celui de HHhMM »
       const maj = !!(m.dayMailAt && m.dayMailSig !== sig) ? kbHhmm(m.dayMailAt) : '';
