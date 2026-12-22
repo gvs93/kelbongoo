@@ -830,7 +830,15 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.41';
+    const APP_VERSION = 'V12.42';
+    // V12.42 — (22/12/2026) 📡 DLC COURTES AU BON NOMBRE (demande Henry) :
+    //   1. Inventaire : après la DLC, « Combien à cette date ? » → « Les 20 » ou « Seulement… ». Le lot suivi porte ce nombre (avant : tout le stock compté).
+    //      Total corrigé après coup → la question revient ; à la clôture le lot n'est jamais plus gros que le comptage.
+    //      Même produit + même DLC déjà suivis (ancien inventaire, Radar) → un seul lot, celui de l'inventaire (l'ancien est gardé dans inventory_dlc.prevDocs).
+    //   2. « À retirer » : sous la consigne, pourquoi il n'en reste peut-être plus (vendus depuis, DLC les plus courtes d'abord) + bouton « Plus en rayon ».
+    //   3. Atelier › Autres outils › 📡 Radar DLC : chercher un produit, noter DLC + quantité (réception, ou DLC courte vue dans la semaine).
+    //      Déjà suivi → « les mêmes » ou « en plus » ; inventaire déjà fait → « déjà là » ou « ils arrivent ». Ne touche pas au stock.
+    //   4. Clôture d'inventaire : lignes « vigilance DLC » (attendu ≠ noté) dans le mail (script KBG STOCK PROXY à jour), sinon petit mail à part.
     // V12.41 — (16/12/2026) ✉️ Mail « DLC du jour à reporter » : ajoute les PERTES SAISIES À LA MAIN dans Pertes (formulaire perte + lot FL Montreuil)
     //   du jour de rattachement — qui, quand, destination (navette ROB / partage / jeté), DLC — + ces lignes dans la feuille « DLC retirées » (PURGE).
     //   Toujours UN mail par jour (mêmes moments qu'avant) ; une saisie à la main change la signature → « 🔁 MIS À JOUR » au renvoi suivant.
@@ -11520,12 +11528,20 @@
     // V11.12 — saisie DLC SANS enregistrement automatique. Sur iPhone, toucher un <input type="date"> le pré-remplit
     //   avec la date du jour et déclenche onChange immédiatement → l'ancien code créait une DLC « aujourd'hui »
     //   (ex. Yaourt framboise DLC 28/11 enregistré au 10/11 ×46). Ici rien n'est écrit tant qu'on n'a pas touché « ✓ Valider ».
-    function KbDlcField({ saved, onValidate, onClose, big }) {
+    // V12.42 — total = quantité comptée : « Les 20 » enregistre tout de suite, « Seulement… » demande combien.
+    function KbDlcField({ saved, savedQty, total, onValidate, onClose, big }) {
       const [draft, setDraft] = React.useState(saved || '');
+      const [part, setPart] = React.useState(false);
+      const T = Math.max(0, Math.round(Number(total) || 0));
+      const [q, setQ] = React.useState(savedQty && savedQty < T ? savedQty : 1);
       const [busy, setBusy] = React.useState(false);
       const d = draft ? Math.round((new Date(draft) - new Date(todayKey())) / 86400000) : null;
       const fmtD = (v) => v ? `${v.slice(8,10)}/${v.slice(5,7)}/${v.slice(0,4)}` : '';
-      const changed = !!draft && draft !== saved;
+      const go = async (n) => { if (busy) return; setBusy(true); try { await onValidate(draft, n); } finally { setBusy(false); } };
+      const qn = Math.min(T, Math.max(0, Math.round(Number(q) || 0)));
+      const H = big ? 58 : 46, F = big ? 19 : 16;
+      const btn = (on) => ({flex:'1 1 0',minWidth:0,minHeight:H,fontSize:F,fontWeight:800,borderRadius:12,cursor:'pointer',border:'2px solid '+(on?'#2e7d32':'#b45309'),background:on?'#2e7d32':'#fff7ed',color:on?'#fff':'#92400e'});
+      const step = {flex:'0 0 '+H+'px',height:H,fontSize:28,fontWeight:700,borderRadius:12,border:'2px solid var(--border)',background:'var(--bg-card,#fff)',color:'var(--ink)',cursor:'pointer'};
       return (
         <div style={{marginTop:8,paddingTop:8,borderTop:'1px dashed var(--border)'}}>
           <div style={{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}}>
@@ -11534,13 +11550,26 @@
               style={{fontSize:big?17:14,padding:big?'10px':'6px',flex:'1 1 150px',minWidth:0,borderRadius:10}} />
             {d !== null && <span style={{fontSize:big?14:12,fontWeight:800,color: d<=0?'var(--danger)':d<=3?'var(--warn)':'var(--accent)'}}>{d<0?'Dépassée':d===0?"Aujourd'hui":d+' j'}</span>}
           </div>
-          <div style={{display:'flex',gap:8,marginTop:8}}>
-            <button disabled={!changed || busy} onClick={async () => { setBusy(true); try { await onValidate(draft); } finally { setBusy(false); } }}
-              style={{flex:1,fontSize:big?17:14,fontWeight:800,padding:big?'12px':'8px',borderRadius:10,border:'2px solid #2e7d32',background: changed ? '#2e7d32' : '#e8f5e9',color: changed ? '#fff' : '#6b8f6e',cursor: changed ? 'pointer' : 'default'}}>
-              {busy ? '…' : changed ? `✓ Valider DLC ${fmtD(draft)}` : (saved ? `✓ DLC ${fmtD(saved)} enregistrée` : 'Choisis la date')}
-            </button>
-            <button onClick={onClose} style={{flex:'0 0 auto',fontSize:big?15:13,padding:big?'12px 14px':'8px 10px',borderRadius:10,border:'1px solid var(--border)',background:'transparent',cursor:'pointer'}}>Fermer</button>
-          </div>
+          {!draft ? null : T <= 0 ? (
+            <div style={{marginTop:8,padding:'10px 12px',borderRadius:10,background:'#fff7ed',border:'2px solid #fdba74',color:'#92400e',fontSize:16,fontWeight:800}}>Compte d'abord le produit, puis note la DLC</div>
+          ) : (
+            <div style={{marginTop:10}}>
+              <div style={{fontSize:big?18:15,fontWeight:800,marginBottom:6}}>Combien au {fmtD(draft).slice(0,5)} ?</div>
+              <div style={{display:'flex',gap:8}}>
+                <button disabled={busy} onClick={() => go(T)} style={btn(!part)}>{busy ? '…' : T === 1 ? 'Le seul' : `Les ${T}`}</button>
+                {T > 1 && <button disabled={busy} onClick={() => setPart(true)} style={btn(part)}>Seulement…</button>}
+              </div>
+              {part && T > 1 && (
+                <div style={{display:'flex',gap:8,marginTop:8}}>
+                  <button aria-label="moins" style={step} onClick={() => setQ(Math.max(1, qn - 1))}>−</button>
+                  <input type="number" inputMode="numeric" min="1" max={T} value={q} onFocus={e => e.target.select()} onChange={e => setQ(e.target.value)} style={{flex:'1 1 0',minWidth:0,width:'auto',height:H,textAlign:'center',fontSize:26,fontWeight:800,padding:0,borderRadius:12}} />
+                  <button aria-label="plus" style={step} onClick={() => setQ(Math.min(T, qn + 1))}>+</button>
+                  <button disabled={busy || qn < 1} onClick={() => go(qn)} style={{...btn(true),flex:'1.4 1 0'}}>✓ {qn || ''}</button>
+                </div>
+              )}
+            </div>
+          )}
+          <button onClick={onClose} style={{marginTop:8,width:'100%',fontSize:big?15:13,padding:big?'10px':'8px',borderRadius:10,border:'1px solid var(--border)',background:'transparent',color:'var(--ink)',cursor:'pointer'}}>Fermer</button>
         </div>
       );
     }
@@ -11575,7 +11604,7 @@
     async function kbInvDlcLoad(invDate) {
       const m = {};
       try { (await storage.getAll('dlc_watch') || []).forEach(w => { if (w && w.fromInventory && w.invDay === invDate && w.productId) m[w.productId] = { dlc: w.dlc, by: w.createdBy || '', at: w.createdAt || '', produit: w.produit || '', producteur: w.producteur || '', qty: w.qtyInit || w.qty || '' }; }); } catch (e) {}
-      try { (await storage.getAll('inventory_dlc') || []).forEach(d => { if (d && d.invDate === invDate && d.productId) m[d.productId] = { dlc: d.dlc, by: d.by || '', at: d.at || '', produit: d.produit || '', producteur: d.producteur || '', qty: d.qty || '' }; }); } catch (e) {}
+      try { (await storage.getAll('inventory_dlc') || []).forEach(d => { if (d && d.invDate === invDate && d.productId) m[d.productId] = { dlc: d.dlc, by: d.by || '', at: d.at || '', produit: d.produit || '', producteur: d.producteur || '', qty: d.qty || '', total: d.total }; }); } catch (e) {}
       return m;
     }
 
@@ -12930,6 +12959,7 @@
       const [manuallyAddedIds, setManuallyAddedIds] = React.useState(new Set()); // produits choisis manuellement depuis le message "non trouvé"
       const [lastUnknownCode, setLastUnknownCode] = React.useState(null); // dernier code non trouvé
       const [dlcInputs, setDlcInputs] = React.useState({}); // {productId: 'YYYY-MM-DD'} — DLC saisie pendant l'inventaire
+      const [dlcQty, setDlcQty] = React.useState({}); // V12.42 — {productId: {qty, total}} : combien à cette DLC, sur combien comptés à ce moment-là
       const [dlcExpandedId, setDlcExpandedId] = React.useState(null); // produit dont le champ DLC est ouvert
       const [dlcBy, setDlcBy] = React.useState({}); // V11.81 — {productId: {by, at}} qui a saisi la DLC
       // V10.25 — ouverture demandée depuis Historique (master) : { date, mode } mémorisé avant la navigation.
@@ -12942,9 +12972,9 @@
         (async () => {
           const m = await kbInvDlcLoad(invDate);
           if (stop) return;
-          const inp = {}, by = {};
-          Object.entries(m).forEach(([pid, x]) => { inp[pid] = x.dlc; by[pid] = { by: x.by, at: x.at }; });
-          setDlcInputs(inp); setDlcBy(by);
+          const inp = {}, by = {}, dq = {};
+          Object.entries(m).forEach(([pid, x]) => { inp[pid] = x.dlc; by[pid] = { by: x.by, at: x.at }; if (x.total != null) dq[pid] = { qty: Number(x.qty) || 0, total: Number(x.total) || 0 }; });
+          setDlcInputs(inp); setDlcBy(by); setDlcQty(dq);
         })();
         return () => { stop = true; };
       }, [invDate]);
@@ -13419,10 +13449,12 @@
       };
 
       // Signaler une DLC pendant l'inventaire → crée une entrée dans dlc_watch
-      const saveDlcFromInventory = async (productId, dlcDate) => {
+      const saveDlcFromInventory = async (productId, dlcDate, dlcN) => {
         if (!dlcDate) return;
+        if (invLocked) { showToast('🔒 Inventaire clôturé — clique « Rouvrir » pour modifier'); return; }
         const p = prodById[productId];
-        const qty = counts[productId] || 1;
+        const total = Number(counts[productId]) || 0;
+        const qty = Math.max(1, Math.min(total || 1, Math.round(Number(dlcN) || total || 1))); // V12.42 — combien à cette DLC
         const days = Math.round((new Date(dlcDate) - new Date(todayKey())) / 86400000);
         // V9.91 — une DLC à plus de 60 j est souvent une erreur d'année : on demande confirmation
         if (days > 60 && !confirm(`DLC le ${dlcDate.slice(8,10)}/${dlcDate.slice(5,7)}/${dlcDate.slice(0,4)} (dans ${days} jours) : c'est bien la bonne année ?`)) return;
@@ -13433,20 +13465,32 @@
         setDlcExpandedId(null);
         // V11.81 — DLC gardée avec l'inventaire (TOUTES les DLC, même longues) : qui l'a saisie, quand → visible en rouvrant
         //   l'inventaire et dans Historique › 📦 Inventaires (calendrier).
-        try { await storage.setDoc('inventory_dlc', kbInvDlcId(invDate, productId), { invDate, productId: String(productId), produit: p?.name || '', producteur: p?.producer || '', dlc: dlcDate, qty, by: session.name, at: new Date().toISOString() }, { replace: true }); } catch (e) {}
+        // V12.42 — l'inventaire fait foi : un lot déjà suivi (autre inventaire, Radar) avec la même DLC est remplacé par celui-ci.
+        //   Il est gardé dans prevDocs (comparaison à la clôture ; remis en place si la DLC est corrigée).
+        const me = { productId: String(productId || ''), produit: p?.name || '', producteur: p?.producer || '' };
+        let all = [], old = null, absorb = [], prevDocs = [];
+        try {
+          all = (await storage.getAll('dlc_watch')) || [];
+          old = await storage.getDoc('inventory_dlc', kbInvDlcId(invDate, productId));
+          if (old && old.dlc !== dlcDate) {
+            for (const x of (old.prevDocs || [])) { if (x && x.id) { await storage.setDoc('dlc_watch', x.id, x, { replace: true }); all = all.filter(w => w.id !== x.id).concat([x]); } }
+          }
+          absorb = all.filter(w => w && !String(w.id || '').startsWith('_') && !String(w.id || '').startsWith('pdpret_') && (!w.status || w.status === 'watch')
+            && w.dlc === dlcDate && !(w.fromInventory && w.invDay === invDate) && kbDlcSameProd(w, me));
+          prevDocs = (old && old.dlc === dlcDate ? (old.prevDocs || []) : []).concat(absorb.map(({ _ts, ...w }) => w));
+        } catch (e) {}
+        setDlcQty(prev => ({ ...prev, [productId]: { qty, total } }));
+        try { await storage.setDoc('inventory_dlc', kbInvDlcId(invDate, productId), { invDate, productId: String(productId), produit: p?.name || '', producteur: p?.producer || '', dlc: dlcDate, qty, total, prevDocs, by: session.name, at: new Date().toISOString(), ...(old && old.dlcEdits ? { dlcEdits: old.dlcEdits } : {}) }, { replace: true }); } catch (e) {}
         // V11.12 — une seule DLC par produit et par inventaire : on retire les DLC saisies avant pour ce produit
         //   dans CET inventaire (ex. le « 10/11 » posé par erreur avant de choisir le 28/11), si encore à traiter.
-        try {
-          const all = await storage.getAll('dlc_watch');
-          for (const w of (all || [])) {
-            if (!w || !w.fromInventory || String(w.productId || '') !== String(productId) || w.invDay !== invDate) continue;
-            if (w.dlc === dlcDate || (w.status && w.status !== 'watch')) continue;
-            const wid = w.id || `dlcw_inv_${productId}_${w.dlc}`;
-            try { await storage.deleteDoc('dlc_watch', wid); } catch (e) {}
-          }
-        } catch (e) {}
+        const restored = new Set(((old && old.dlc !== dlcDate && old.prevDocs) || []).map(x => x && x.id));
+        for (const w of all) {
+          if (!w || !w.fromInventory || String(w.productId || '') !== String(productId) || w.invDay !== invDate) continue;
+          if (w.dlc === dlcDate || (w.status && w.status !== 'watch') || restored.has(w.id)) continue;
+          try { await storage.deleteDoc('dlc_watch', w.id || `dlcw_inv_${productId}_${w.dlc}`); } catch (e) {}
+        }
         // V9.91 — suivie si elle peut passer « À retirer » avant le prochain inventaire (≤ 14 j)
-        if (days > 14) {
+        if (days > 14 && !absorb.length && !(old && old.dlc === dlcDate && (old.prevDocs || []).length)) {
           showToast(`📅 DLC notée (${days}j) — longue, pas de suivi`);
           return;
         }
@@ -13455,7 +13499,7 @@
         const now = new Date().toISOString();
         // V12.40 — lot de CET inventaire, même produit, même DLC, déjà traité (ex. DLC corrigée par le Master) : ne pas le remettre « à retirer »
         try {
-          const done = (await storage.getAll('dlc_watch') || []).find(w => w && w.fromInventory && String(w.productId || '') === String(productId) && w.invDay === invDate && w.dlc === dlcDate && w.status && w.status !== 'watch');
+          const done = all.find(w => w && w.fromInventory && String(w.productId || '') === String(productId) && w.invDay === invDate && w.dlc === dlcDate && w.status && w.status !== 'watch');
           if (done) { showToast(`✅ DLC notée · ${p?.name || 'ce produit'} (DLC ${dlcDate.slice(8,10)}/${dlcDate.slice(5,7)}) déjà traité${done.resolvedBy ? ' par ' + done.resolvedBy : ''}`); return; }
         } catch (e) {}
         // V12.11 — même produit + même DLC DÉJÀ TRAITÉ (retiré, écoulé…) : ne jamais le remettre « à retirer ».
@@ -13476,10 +13520,31 @@
             createdBy: session.name, createdAt: now,
             lastCheckAt: now, lastCheckBy: session.name,
             fromInventory: true,
-          });
+            ...((all.find(w => w.id === id) || {}).dlcEdits ? { dlcEdits: all.find(w => w.id === id).dlcEdits } : {}),
+          }, { replace: true });
+          for (const w of absorb) { if (w.id !== id) { try { await storage.deleteDoc('dlc_watch', w.id); } catch (e) {} } } // V12.42 — jamais deux lots pour la même DLC
           showToast(days <= 0 ? '⚠️ DLC dépassée → apparaît dans « À retirer »' : `📅 DLC ${days}j suivie → passera dans « À retirer » au bon moment`);
         } catch (e) {
           showToast('Erreur DLC : ' + e.message);
+        }
+      };
+
+      // V12.42 — total corrigé après la DLC : « combien au 30/12 ? » revient (sur la carte), et la clôture ajuste ce qui reste sans réponse
+      const dlcAsk = (id) => !invLocked && dlcInputs[id] && dlcQty[id] && counts[id] != null && Number(counts[id]) !== Number(dlcQty[id].total);
+      const dlcAskBox = (id) => dlcAsk(id) && dlcExpandedId !== id ? (
+        <button onClick={() => setDlcExpandedId(id)} style={{marginTop:8,width:'100%',padding:'12px',borderRadius:12,border:'3px solid #ef6c00',background:'#fff3e0',color:'#b34700',fontSize:17,fontWeight:800,cursor:'pointer'}}>
+          Le total a changé ({dlcQty[id].total} → {counts[id]}). Combien au {dlcInputs[id].slice(8,10)}/{dlcInputs[id].slice(5,7)} ?
+        </button>) : null;
+      const dlcReconcile = async () => {
+        for (const id of Object.keys(dlcQty)) {
+          if (!dlcInputs[id] || counts[id] == null || Number(counts[id]) === Number(dlcQty[id].total)) continue;
+          const c = Number(counts[id]) || 0, o = dlcQty[id], q = o.qty >= o.total ? c : Math.min(o.qty, c);
+          try {
+            await storage.setDoc('inventory_dlc', kbInvDlcId(invDate, id), { qty: q, total: c });
+            const lots = ((await storage.getAll('dlc_watch')) || []).filter(w => w && w.fromInventory && w.invDay === invDate && String(w.productId || '') === String(id) && w.dlc === dlcInputs[id] && (!w.status || w.status === 'watch'));
+            for (const w of lots) { if (q > 0) await storage.setDoc('dlc_watch', w.id, { qty: q, qtyInit: q }); else await storage.deleteDoc('dlc_watch', w.id); }
+            setDlcQty(prev => ({ ...prev, [id]: { qty: q, total: c } }));
+          } catch (e) {}
         }
       };
 
@@ -13550,12 +13615,20 @@
         try {
           const who = initials + ' · ' + session.name;
           let sheetId, name, url, stockDate, writtenN = 0;
+          // V12.42 — vigilance DLC : attendu (lot suivi − vendus − pertes) ≠ noté à l'inventaire. Ne bloque jamais la clôture.
+          let vigil = [];
+          try {
+            await dlcReconcile();
+            const cn = {}; counted.forEach(id => { if (!kbIsFLProduct(prodById[id])) cn[id] = { qty: Number(counts[id]) || 0, produit: prodById[id]?.name || '', producteur: prodById[id]?.producer || '' }; });
+            vigil = await Promise.race([kbDlcVigilLoad(invDate, cn), new Promise(res => setTimeout(() => res([]), 20000))]);
+          } catch (e) { console.warn('vigilance DLC', e); }
           if (reuse) {
             sheetId = reuse.sheetId; name = reuse.name; stockDate = reuse.stockDate || '';
             const wr = await stockPost({ secret: FRESHDESK_SECRET, action: 'inv_write', sheetId, items, clearFirst: true });
             writtenN = kbInvWrittenN(wr);
             if (!kbInvWriteOk(wr, items.length)) { kbInvWriteFail(showToast, wr, items.length, reuse.url); setWriting(false); setClosingInv(false); return; }
-            const cl = await stockPost({ secret: FRESHDESK_SECRET, action: 'inv_close', sheetId, by: who, stockDate });
+            const cl = await stockPost({ secret: FRESHDESK_SECRET, action: 'inv_close', sheetId, by: who, stockDate, vigil });
+            kbDlcVigilMail(cl, vigil, invDate, who);
             url = (cl && cl.url) || reuse.url;
             setWriteResult({ written: writtenN, sheet: name, url, newSheet: true, updated: true });
           } else {
@@ -13566,7 +13639,8 @@
             const wr = await stockPost({ secret: FRESHDESK_SECRET, action: 'inv_write', sheetId, items });
             writtenN = kbInvWrittenN(wr);
             if (!kbInvWriteOk(wr, items.length)) { kbInvWriteFail(showToast, wr, items.length, nw.url); setWriting(false); setClosingInv(false); return; }
-            const cl = await stockPost({ secret: FRESHDESK_SECRET, action: 'inv_close', sheetId, by: who, stockDate });
+            const cl = await stockPost({ secret: FRESHDESK_SECRET, action: 'inv_close', sheetId, by: who, stockDate, vigil });
+            kbDlcVigilMail(cl, vigil, invDate, who);
             url = (cl && cl.url) || nw.url;
             setWriteResult({ written: writtenN, sheet: name, url, newSheet: true });
           }
@@ -13978,9 +14052,10 @@
                       <button onClick={()=>changeCount(p.id, 0)}
                         style={{flex:'0 0 auto',fontSize:14,padding:'9px 16px',borderRadius:10,border:'1px solid var(--border)',background:'transparent',color:'var(--ink)',cursor:'pointer',fontWeight:700}}>Stock 0</button>
                       <button onClick={()=>setDlcExpandedId(prev => prev===p.id ? null : p.id)}
-                        style={{flex:1,fontSize:14,padding:'9px 14px',borderRadius:10,border:`1px solid ${hasDlc?'#b45309':'var(--border)'}`,background:'transparent',color: hasDlc ? '#b45309' : 'var(--ink-mute)',cursor:'pointer',fontWeight:700}}>{hasDlc ? `✓ DLC ${dlcInputs[p.id].slice(8,10)}/${dlcInputs[p.id].slice(5,7)}` : '📅 DLC courte'}</button>
+                        style={{flex:1,fontSize:14,padding:'9px 14px',borderRadius:10,border:`1px solid ${hasDlc?'#b45309':'var(--border)'}`,background:'transparent',color: hasDlc ? '#b45309' : 'var(--ink-mute)',cursor:'pointer',fontWeight:700}}>{hasDlc ? `✓ ${dlcQty[p.id] ? '×' + dlcQty[p.id].qty + ' au' : 'DLC'} ${dlcInputs[p.id].slice(8,10)}/${dlcInputs[p.id].slice(5,7)}` : '📅 DLC courte'}</button>
                     </div>
-                    {dlcOpen && <KbDlcField big saved={dlcInputs[p.id] || ''} onValidate={(v)=>saveDlcFromInventory(p.id, v)} onClose={()=>setDlcExpandedId(null)} />}
+                    {dlcOpen && <KbDlcField big saved={dlcInputs[p.id] || ''} key={'dlc'+p.id+'_'+(counts[p.id]||0)} total={counts[p.id]} savedQty={dlcQty[p.id] && dlcQty[p.id].qty} onValidate={(v,n)=>saveDlcFromInventory(p.id, v, n)} onClose={()=>setDlcExpandedId(null)} />}
+                    {dlcAskBox(p.id)}
                     {hasDlc && dlcInputs[p.id] <= kbInvDlcLimit(invDate) && <div style={{marginTop:8,padding:'8px 10px',borderRadius:10,background:'#c62828',color:'#fff',fontSize:16,fontWeight:800,textAlign:'center'}}>⚠️ DLC {formatDateShort(dlcInputs[p.id])} ≤ {formatDateShort(kbInvDlcLimit(invDate))} : trop courte pour le client</div>}
                   </div>
                   );
@@ -14014,13 +14089,14 @@
                       <div style={{display:'flex',gap:6,alignItems:'center'}}>
                         <button className="btn-ghost" style={{fontSize:11,padding:'2px 6px',color: hasDlc ? 'var(--accent-dark)' : 'var(--ink-mute)'}}
                           onClick={()=>setDlcExpandedId(prev => prev===id ? null : id)}>
-                          {hasDlc ? '✓ DLC' : '📅 DLC'}
+                          {hasDlc ? `✓ DLC${dlcQty[id] ? ' ×' + dlcQty[id].qty : ''}` : '📅 DLC'}
                         </button>
                         <strong>{counts[id]}</strong>
                         <button className="btn-ghost" style={{fontSize:11,padding:'2px 6px'}} onClick={()=>clearCount(id)}>✕</button>
                       </div>
                     </div>
-                    {dlcExpandedId === id && <KbDlcField saved={dlcInputs[id] || ''} onValidate={(v)=>saveDlcFromInventory(id, v)} onClose={()=>setDlcExpandedId(null)} />}
+                    {dlcExpandedId === id && <KbDlcField saved={dlcInputs[id] || ''} key={'dlc'+id+'_'+(counts[id]||0)} total={counts[id]} savedQty={dlcQty[id] && dlcQty[id].qty} onValidate={(v,n)=>saveDlcFromInventory(id, v, n)} onClose={()=>setDlcExpandedId(null)} />}
+                    {dlcAskBox(id)}
                   </div>
                   );
                 })}
@@ -22444,6 +22520,7 @@
       const nDone = steps.filter(isDone).length, pct = Math.round(nDone / steps.length * 100);
       const tiles = [
         { k: 'mep', img: '📦', bg: '#e3f2fd', ink: '#0d47a1', t: 'Mise en place', sub: 'commandes · rolls · estimations' },  // V11.93
+        { k: 'radardlc', img: '📡', bg: '#fff8d6', ink: '#6d4c00', t: 'Radar DLC', sub: 'noter une DLC reçue ou vue' },  // V12.42
         { k: 'losses', img: '🗑️', bg: '#ffe9d6', ink: '#a14a00', t: 'Pertes', sub: 'saisir une perte' },
         { k: 'enldestr', img: '♻️', bg: '#e6f4d9', ink: '#33691e', t: 'Enlèvement Rungis', sub: 'cartons · palettes' },
         { k: 'conso', img: '🛍️', bg: '#e0f7fa', ink: '#006064', t: 'Sachets & films', sub: 'stock consommables' },
@@ -35042,6 +35119,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     function kbDlcSourceLabel(w) {
       if (w.source === 'retour_pdp' || String(w.id || '').startsWith('pdpret_')) return 'Retour PDP';
       if (w.fromInventory) return 'Inventaire';
+      if (w.radar) return 'Radar DLC';
       if (w.horsInv) return 'Ajout hors inventaire';
       return 'Ajout manuel';
     }
@@ -44919,6 +44997,81 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (i.qtyCount != null && i.countDay) return { qty: Number(i.qtyCount) || 0, from: i.countDay, counted: true };
       return { qty: Number(i.qtyInit != null ? i.qtyInit : i.qty) || 0, from: i.invDay || created || todayKey(), counted: false };
     }
+    // V12.42 — même produit (id si les deux l'ont, sinon nom + producteur)
+    function kbDlcSameProd(a, b) {
+      if (a.productId && b.productId && String(a.productId) === String(b.productId)) return true;
+      return kbDlcKeyName(a.produit, a.producteur) === kbDlcKeyName(b.produit, b.producteur);
+    }
+    // V12.42 — unités du même produit à une DLC PLUS COURTE, encore là quand ce lot a commencé : vendues avant lui (rotation)
+    function kbDlcShorterQty(i, lots) {
+      const from = kbDlcBase(i).from;
+      return (lots || []).reduce((n, w) => {
+        if (!w || w.id === i.id || String(w.id || '').startsWith('_') || !kbDlcValid(w.dlc) || w.dlc >= i.dlc || !kbDlcSameProd(w, i)) return n;
+        if (w.status && w.status !== 'watch' && String(w.retirerDay || w.resolvedAt || '').slice(0, 10) <= from) return n;
+        return n + Math.max(0, (Number(kbDlcBase(w).qty) || 0) - (Number(w.qtyRetired) || 0));
+      }, 0);
+    }
+    // V12.42 — VIGILANCE à la clôture de l'inventaire (calcul pur, testable).
+    //   notes = inventory_dlc de cet inventaire · lots = dlc_watch · counts = {id: {qty, produit, producteur}} · sold(lot) / lost(lot) = sorties depuis le lot
+    function kbDlcVigilRows({ invDate, notes, lots, counts, sold, lost }) {
+      const rows = [], lim = kbInvDlcLimit(invDate);
+      const pool = (notes || []).reduce((a, n) => a.concat(n.prevDocs || []), []).concat((lots || []).filter(w => !(w.fromInventory && w.invDay === invDate)));
+      const expect = (ls) => {
+        let q = 0, s = 0, l = 0;
+        ls.forEach(w => { const base = Math.max(0, Math.round(Number(kbDlcBase(w).qty) || 0)); const av = Math.max(0, sold(w) - kbDlcShorterQty(w, pool)); q += base; s = Math.max(s, av); l = Math.max(l, lost(w)); });
+        s = Math.min(q, Math.round(s)); l = Math.min(q - s, Math.round(l));
+        return { q, s, l, exp: q - s - l };
+      };
+      const src = (ls) => { const w = ls.slice().sort((a, b) => kbDlcBase(a).from.localeCompare(kbDlcBase(b).from))[0]; const f = formatDateShort(kbDlcBase(w).from); return w.radar ? `Radar DLC du ${f}` : w.fromInventory ? `inventaire du ${f}` : `suivi du ${f}`; };
+      const calc = (e, ls) => `${e.q} (${src(ls)})${e.s ? ` − ${e.s} vendu${e.s > 1 ? 's' : ''}` : ''}${e.l ? ` − ${e.l} en perte` : ''} = ${e.exp} attendu${e.exp > 1 ? 's' : ''}`;
+      (notes || []).forEach(n => {
+        const c = counts[n.productId]; if (!c || !(n.prevDocs || []).length) return;
+        const ret = (lots || []).filter(w => String(w.id || '').startsWith('pdpret_') && (!w.status || w.status === 'watch') && w.dlc === n.dlc && kbDlcSameProd(w, n));
+        const ls = n.prevDocs.concat(ret), e = expect(ls), q = Number(n.qty) || 0;
+        if (q === e.exp) return;
+        const why = q < e.exp ? `il en manque ${e.exp - q} : perte pas saisie, ou erreur de comptage`
+          : q > e.q ? `${q - e.exp} de trop : arrivage pas noté, ou erreur de comptage`
+          : `${q - e.exp} de trop : les autres DLC sont parties avant (rotation à vérifier)`;
+        rows.push({ des: n.produit, prod: n.producteur, dlc: n.dlc, exp: e.exp, cnt: q, txt: `${calc(e, ls)}, ${q} noté${q > 1 ? 's' : ''} → ${why}` });
+      });
+      (lots || []).forEach(w => {
+        if (!w || String(w.id || '').startsWith('_') || String(w.id || '').startsWith('pdpret_') || (w.status && w.status !== 'watch') || (w.fromInventory && w.invDay === invDate) || !kbDlcValid(w.dlc) || w.dlc > lim) return;
+        const id = Object.keys(counts).find(k => kbDlcSameProd({ productId: k, produit: counts[k].produit, producteur: counts[k].producteur }, w)); if (!id) return;
+        const e = expect([w]); if (e.exp <= 0) return;
+        const c = counts[id], other = (notes || []).find(n => String(n.productId) === String(id));
+        rows.push({ des: w.produit, prod: w.producteur, dlc: w.dlc, exp: e.exp, cnt: c.qty ? '?' : 0, txt: `${calc(e, [w])}, ${!c.qty ? 'produit compté 0' : `DLC pas notée (${c.qty} comptés${other ? `, DLC ${formatDateShort(other.dlc)} notée` : ''})`} → à vérifier en rayon` });
+      });
+      return rows.sort((a, b) => String(a.dlc).localeCompare(String(b.dlc)));
+    }
+    async function kbDlcVigilLoad(invDate, counts) {
+      const [watch, inv] = await Promise.all([storage.getAll('dlc_watch'), storage.getAll('inventory_dlc')]);
+      const lots = (watch || []).filter(w => w && !String(w.id || '').startsWith('_'));
+      const notes = (inv || []).filter(n => n && n.invDate === invDate && n.dlc);
+      const concerned = notes.reduce((a, n) => a.concat(n.prevDocs || []), []).concat(lots.filter(w => (!w.status || w.status === 'watch') && !(w.fromInventory && w.invDay === invDate)));
+      if (!concerned.length) return [];
+      const min = addDays(todayKey(), -21), tomorrow = addDays(todayKey(), 1);
+      let start = addDays(concerned.map(w => kbDlcBase(w).from).sort()[0], 1); if (start < min) start = min;
+      const days = []; for (let d = start; d <= tomorrow; d = addDays(d, 1)) days.push(d);
+      const perDay = (await Promise.all(days.map(async d => {
+        const [od, meta] = await Promise.all([storage.getDoc(`day_${d}_orders`, 'data').catch(() => null), storage.getDoc(`day_${d}_prep`, 'meta').catch(() => null)]);
+        if (d > todayKey() && !(meta && meta.closed)) return null;
+        const items = []; ((od && od.orders) || []).forEach(o => { if (o && !o._test) (o.items || []).forEach(it => { const q = Number(it.qty) || 0; if (q > 0) items.push({ productId: it.id ? String(it.id) : '', produit: it.produit, producteur: it.producteur, q }); }); });
+        return { d, closedAt: (meta && meta.closedAt) || '', items };
+      }))).filter(Boolean);
+      const raw = await kbLoadDlcPertesRaw().catch(() => ({ losses: [] }));
+      // une prépa clôturée AVANT que le lot soit noté était déjà sortie du rayon : pas comptée
+      const sold = (w) => { const from = kbDlcBase(w).from; return perDay.reduce((n, D) => D.d <= from || (D.closedAt && w.createdAt && new Date(D.closedAt) < new Date(w.createdAt)) ? n : n + D.items.reduce((a, it) => kbDlcSameProd(it, w) ? a + it.q : a, 0), 0); };
+      const lost = (w) => raw.losses.reduce((n, l) => l && !l.fromDlc && !l.usingWeight && !String(l.id || '').startsWith('lossret_') && String(l.createdAt || l.day || '') > String(w.createdAt || kbDlcBase(w).from) && (!l.dlc || l.dlc === w.dlc) && kbDlcSameProd({ produit: l.produit || l.productName, producteur: l.producteur }, w) ? n + (Number(l.quantity) || 0) : n, 0);
+      return kbDlcVigilRows({ invDate, notes, lots, counts, sold, lost });
+    }
+    // Le script à jour met les lignes dans le mail d'inventaire (il répond vigil: n). Ancien script → petit mail à part.
+    async function kbDlcVigilMail(cl, rows, invDate, by) {
+      if (!rows || !rows.length || !cl || cl.ok === false || cl.vigil != null) return;
+      const e = (x) => String(x == null ? '' : x).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+      const htmlBody = `<div style="font-family:Arial,sans-serif;max-width:720px"><h2 style="color:#b45309;margin:0 0 6px">Vigilance DLC — inventaire du ${formatDateShort(invDate)}</h2><p style="font-size:13px;color:#666">Clôturé par ${e(by)}. Attendu = lot suivi − vendus − pertes, les DLC les plus courtes d'abord.</p>`
+        + rows.map(x => `<div style="border-left:4px solid #ef6c00;padding:6px 10px;margin:8px 0;font-size:14px"><b>${e(x.des)}</b> · DLC ${formatDateShort(x.dlc)}<br>${e(x.txt)}</div>`).join('') + '</div>';
+      try { await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: 'rr@pribon.org', cc: 'hg@probon.fr', subject: `Vigilance DLC — inventaire du ${formatDateShort(invDate)} — ${rows.length} à vérifier`, htmlBody, body: rows.map(x => `* ${x.des} (DLC ${formatDateShort(x.dlc)}) : ${x.txt}`).join('\n') }); } catch (_) {}
+    }
     function useDlcSales(items) {
       const [sales, setSales] = React.useState({ byId: {}, byName: {}, byProd: {}, days: [], ready: false });
       const sig = items.map(i => i.id + ':' + kbDlcBase(i).from).sort().join(',');
@@ -45111,11 +45264,23 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const cmd = Math.max(0, Math.round(Number(i.cmd) || 0));
       const n = Math.max(0, atDlc - cmd);
       const sold = sd.found ? Math.round(sd.sold) : null;
-      const resteTh = sold != null && atDlc ? Math.max(0, atDlc - sold) : null;
-      return { n, atDlc, cmd, from: base.from, stockTh, sold, resteTh };
+      // V12.42 — les DLC plus courtes du même produit sont parties en premier (i.shorter)
+      const soldLot = sold != null ? Math.min(atDlc, Math.max(0, sold - (Number(i.shorter) || 0))) : null;
+      const resteTh = sold != null && atDlc ? Math.max(0, atDlc - soldLot) : null;
+      return { n, atDlc, cmd, from: base.from, stockTh, sold, soldLot, resteTh };
     }
     // V12.11 — dispatcheur : une seule consigne claire, le reste en petit (stock compté / théorique, le stock peut être faux).
     //   full (Master) = tout le détail comme avant (vendus depuis, rotation).
+    // V12.42 — pourquoi il n'en reste peut-être plus (la consigne reste « À retirer »)
+    function DlcMaybeNone({ info }) {
+      if (!info.n || !info.soldLot) return null;
+      const reste = Math.max(0, info.resteTh - info.cmd);
+      if (reste >= info.n) return null;
+      const v = `${info.soldLot} vendu${info.soldLot > 1 ? 's' : ''} depuis le ${formatDateShort(info.from)}`;
+      return <div style={{ marginTop: 8, padding: '9px 12px', borderRadius: 12, background: '#fff8e1', border: '2px solid #ffca28', color: '#6d4c00', fontSize: 16, fontWeight: 700, lineHeight: 1.3 }}>
+        {reste === 0 ? <>Il n'en reste peut-être plus : {v}. Va vérifier.</> : <>Il en reste peut-être seulement {reste} : {v}. Va vérifier.</>}
+      </div>;
+    }
     function DlcRotationLine({ info, today, full }) {
       if (!full) {
         const small = [];
@@ -45197,7 +45362,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const od = useDlcNextOrders(nextDistrib);
       return React.useMemo(() => {
         const ordersLoaded = !!od.loaded;
-        if (!items || !od.ready) return { ready: false, list: [], done: [], corr: [], total: 0, morning: null, today, nextDistrib, ordersLoaded, ordersCount: 0, ordersAt: '' };
+        if (!items || !od.ready) return { ready: false, list: [], done: [], corr: [], total: 0, morning: null, today, nextDistrib, ordersLoaded, ordersCount: 0, ordersAt: '', real: (items || []).filter(i => !String(i.id || '').startsWith('_')) };
         const morning = items.find(i => i.id === kbMorningId(today)) || null;
         const real = items.filter(i => !String(i.id || '').startsWith('_'));
         const sellable = (i) => kbDlcValid(i.dlc) && dlcDaysLeft(i.dlc, nextDistrib) >= kbDlcMinDays(i);
@@ -45221,7 +45386,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         const dejaRetire = (i) => (i.retirerDay === today && !!i.lossId) || (() => { const at = doneKey[kbDlcGroupKey(i) + '|' + i.dlc]; return !!at && String(i.createdAt || '') <= at; })();
         const cand = real.filter(i => (!i.status || i.status === 'watch') && i.dlc && kbDlcToRemove(i, today) && !dejaRetire(i))
           .map(i => { const need = kbDlcMinDays(i); const early = kbDlcValid(i.dlc) && dlcDaysLeft(i.dlc, nextDistrib) >= need ? kbDlcAnticipe(i, today, need) : null;
-            return { ...i, need, early, cmd: cmdOf[i.id] || 0, days: kbDlcValid(i.dlc) ? dlcDaysLeft(i.dlc, today) : null }; })
+            return { ...i, need, early, shorter: kbDlcShorterQty(i, real), cmd: cmdOf[i.id] || 0, days: kbDlcValid(i.dlc) ? dlcDaysLeft(i.dlc, today) : null }; })
           .sort((a, b) => String(a.dlc).localeCompare(String(b.dlc)) || String(a.produit).localeCompare(String(b.produit)));
         // V12.11 — lot qui part ENTIÈREMENT dans les commandes de la prochaine distrib : rien à faire pour le dispatcheur
         //   → n'apparaît pas ; il est clôturé tout seul (écoulé · commandes, pas de perte) par useDlcAutoCommandes.
@@ -45238,7 +45403,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           .sort((a, b) => String(b.resolvedAt || '').localeCompare(String(a.resolvedAt || '')));
         const corr = ordersLoaded ? done.filter(i => (i.status === 'rob' || i.status === 'perte') && !i.corrDone && (Number(i.qtyRetired) || 0) > 0 && (cmdOf[i.id] || 0) > 0)
           .map(i => ({ ...i, remettre: Math.min(Number(i.qtyRetired) || 0, cmdOf[i.id] || 0) })) : [];
-        return { ready: true, list, auto, reopened, firstDlc, done, corr, total: list.length, morning, today, nextDistrib, ordersLoaded, ordersPartial: !!od.partial, ordersCount: od.count, ordersAt: od.at };
+        return { ready: true, real, list, auto, reopened, firstDlc, done, corr, total: list.length, morning, today, nextDistrib, ordersLoaded, ordersPartial: !!od.partial, ordersCount: od.count, ordersAt: od.at };
       }, [items, today, rules, od]);
     }
     // V12.11 — DLC la plus courte suivie pour un produit (prépa : « prends d'abord la DLC … »)
@@ -46002,6 +46167,144 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       );
     }
 
+    // ════════════════════════════════════════════════════════════════
+    // V12.42 — 📡 RADAR DLC (Atelier › Autres outils) : noter la DLC d'une réception (Raimbaud ou son Claude, d'après le BL)
+    //   ou une DLC courte vue dans la semaine. Même geste que l'inventaire : produit → DLC → quantité.
+    //   Écrit SEULEMENT dans dlc_watch (radar: true) : le stock reste lu sur la feuille de stock.
+    // ════════════════════════════════════════════════════════════════
+    // Dernier comptage de CE produit (8 jours) + DLC notée à ce moment-là
+    async function kbLastCount(productId) {
+      if (!productId) return null;
+      const today = todayKey(), min = addDays(today, -8);
+      const closed = (await storage.getAll('inventory_closed').catch(() => [])) || [];
+      const days = [...new Set([today, ...closed.map(c => c && c.invDate).filter(d => kbDlcValid(d) && d >= min && d <= today)])].sort().reverse();
+      for (const day of days) {
+        const got = (await Promise.all(['matin', 'soir'].map(m => storage.getDoc(`inventory_${day}_${m}`, String(productId)).catch(() => null)))).filter(x => x && x.qty != null)
+          .sort((a, b) => String(b.countedAt || '').localeCompare(String(a.countedAt || '')))[0];
+        if (got) return { day, qty: Number(got.qty) || 0, at: got.countedAt || '', note: await storage.getDoc('inventory_dlc', kbInvDlcId(day, productId)).catch(() => null) };
+      }
+      return null;
+    }
+    function KbRadarForm({ products, session, board, onSaved }) {
+      const showToast = React.useContext(ToastContext);
+      const [productKey, setProductKey] = React.useState('');
+      const [dlc, setDlc] = React.useState('');
+      const [qty, setQty] = React.useState('');
+      const [last, setLast] = React.useState(undefined); // undefined = recherche en cours · null = pas compté
+      const [la, setLa] = React.useState(false);         // « déjà là » choisi
+      const [busy, setBusy] = React.useState(false);
+      const P = React.useMemo(() => {
+        if (!productKey) return null;
+        if (productKey.startsWith('FREE:')) return { produit: productKey.slice(5), producteur: '', productId: '' };
+        const p = (products || []).find(x => `${x.producteur}|${x.produit}` === productKey);
+        const [pr, pn] = productKey.split('|');
+        return { producteur: (p && p.producteur) || pr || '', produit: (p && p.produit) || pn || '', productId: String((p && (p.id || p.productId)) || '') };
+      }, [productKey, products]);
+      React.useEffect(() => { let stop = false; setLast(undefined); setLa(false); if (!P) return;
+        kbLastCount(P.productId).then(x => { if (!stop) setLast(x); }).catch(() => { if (!stop) setLast(null); });
+        return () => { stop = true; }; }, [P]);
+      React.useEffect(() => { setLa(false); }, [dlc]);
+      const q = Math.round(Number(qty) || 0);
+      const ok = !!P && kbDlcValid(dlc) && q > 0;
+      const same = ok ? (board.real || []).find(w => (!w.status || w.status === 'watch') && !String(w.id).startsWith('pdpret_') && w.dlc === dlc && kbDlcSameProd(w, P)) : null;
+      const jour = (d) => kbCmDate(d).split(' ').slice(0, 1) + ' ' + formatDateShort(d);
+      const checkYear = () => { const n = dlcDaysLeft(dlc, board.today); return n <= 60 || confirm(`DLC le ${dlc.slice(8, 10)}/${dlc.slice(5, 7)}/${dlc.slice(0, 4)} (dans ${n} jours) : c'est bien la bonne année ?`); };
+      const fin = (msg) => { showToast(msg); onSaved(); };
+      const ajouter = async (n, dejaLa) => {
+        if (!checkYear()) return;
+        setBusy(true);
+        try {
+          const now = new Date().toISOString(), id = `dlcw_radar_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          await storage.setDoc('dlc_watch', id, { id, ...P, dlc, qty: n, qtyInit: n, invDay: dejaLa ? last.day : board.today, horsInv: true, radar: true, qtyRecue: q, dejaLa: !!dejaLa,
+            status: 'watch', createdBy: session.name, createdAt: now, lastCheckAt: now, lastCheckBy: session.name });
+          fin(`📡 ${kbProdName(P.produit)} ×${n} suivi, DLC ${formatDateShort(dlc)}`);
+        } catch (e) { showToast('Erreur : ' + e.message); setBusy(false); }
+      };
+      const enPlus = async () => {
+        setBusy(true);
+        try {
+          const cur = (await storage.getDoc('dlc_watch', same.id)) || same, n = (Number(kbDlcBase(cur).qty) || 0) + q;
+          await storage.setDoc('dlc_watch', same.id, { qty: n, qtyInit: n, radarAdds: [...(cur.radarAdds || []), { at: new Date().toISOString(), by: session.name, qty: q }].slice(-20) });
+          fin(`📡 ${kbProdName(P.produit)} : +${q}, ${n} suivis au ${formatDateShort(dlc)}`);
+        } catch (e) { showToast('Erreur : ' + e.message); setBusy(false); }
+      };
+      const lbl = { fontSize: 17, fontWeight: 700, display: 'block', margin: '14px 0 6px' };
+      const box = (c, bg) => ({ marginTop: 14, borderRadius: 14, padding: '12px 14px', fontSize: 17, fontWeight: 700, lineHeight: 1.35, background: bg, border: '2px solid ' + c, color: c });
+      const B = ({ bg, onClick, children }) => <button disabled={busy} onClick={onClick} style={{ flex: '1 1 150px', minHeight: 60, padding: '8px 10px', fontSize: 18, fontWeight: 700, borderRadius: 14, border: 'none', background: bg, color: '#fff', cursor: 'pointer' }}>{children}</button>;
+      const row = { display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' };
+      const lim = last ? kbInvDlcLimit(last.day) : '';
+      const nLa = last ? Math.min(q, last.qty) : 0;
+      return (
+        <div style={{ border: '3px solid #f0b429', borderRadius: 16, padding: 14, background: 'var(--bg-card)' }}>
+          <label style={{ ...lbl, marginTop: 0 }}>1 · Produit</label>
+          <ProductPicker products={products} value={productKey} onChange={setProductKey} allowFreetext={true} />
+          {P && <>
+            <label style={lbl}>2 · DLC</label>
+            <input type="date" aria-label="DLC" value={dlc} onChange={e => setDlc(e.target.value)} style={{ fontSize: 22, padding: '10px', width: '100%', boxSizing: 'border-box' }} />
+            <label style={lbl}>3 · Combien à cette DLC ? <span style={{ fontWeight: 500, color: 'var(--ink-mute)' }}>(à l'unité, pas en colis)</span></label>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <button aria-label="moins" onClick={() => { setQty(Math.max(1, q - 1)); setLa(false); }} style={{ width: 64, height: 64, fontSize: 36, fontWeight: 700, borderRadius: 14, border: '2px solid var(--line)', background: 'var(--bg-card)', color: 'var(--ink)' }}>−</button>
+              <input type="number" aria-label="Quantité" inputMode="numeric" min="1" value={qty} placeholder="?" onChange={e => { setQty(e.target.value); setLa(false); }} style={{ flex: 1, minWidth: 0, fontSize: 36, fontWeight: 700, textAlign: 'center', padding: 6 }} />
+              <button aria-label="plus" onClick={() => { setQty(q + 1); setLa(false); }} style={{ width: 64, height: 64, fontSize: 36, fontWeight: 700, borderRadius: 14, border: 'none', background: '#1565c0', color: '#fff' }}>+</button>
+            </div>
+          </>}
+          {ok && (same ? (
+            <div style={box('#0d47a1', '#e3f2fd')}>
+              Déjà signalé {jour(kbDlcBase(same).from)}{same.createdBy ? ` par ${same.createdBy}` : ''} : ×{kbDlcBase(same).qty} au {formatDateShort(dlc)}.
+              <div style={row}><B bg="#546e7a" onClick={() => fin('👍 Déjà suivi, rien à ajouter')}>Ce sont les mêmes</B><B bg="#1565c0" onClick={enPlus}>{q} de plus arrivent</B></div>
+            </div>
+          ) : last === undefined ? <div style={box('#546e7a', 'var(--bg-muted)')}>Recherche du dernier inventaire…</div>
+          : last && !la ? (
+            <div style={box('#8a4b00', '#fff3e0')}>
+              Inventaire {jour(last.day)} déjà fait : ×{last.qty} compté{last.qty > 1 ? 's' : ''}. Ces produits étaient-ils déjà en rayon pendant le comptage ?
+              <div style={row}><B bg="#b45309" onClick={() => setLa(true)}>Oui, déjà là</B><B bg="#1565c0" onClick={() => ajouter(q, false)}>Non, ils arrivent</B></div>
+            </div>
+          ) : last && la ? (
+            <div style={box(dlc <= lim ? '#b71c1c' : '#1b5e20', dlc <= lim ? '#fdecea' : '#e8f5e9')}>
+              {last.qty === 0 ? <>Compté 0 {jour(last.day)} : il n'en restait plus, rien à suivre.</>
+                : dlc <= lim ? <>Aurait dû être noté {jour(last.day)} : va vérifier en rayon.</>
+                : <>Normal qu'elle ne soit pas notée : {jour(last.day)}, on demandait les DLC jusqu'au {formatDateShort(lim)}.</>}
+              {last.note && last.note.dlc && <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>DLC notée ce jour-là : {formatDateShort(last.note.dlc)}{last.note.qty ? ` ×${last.note.qty}` : ''}</div>}
+              <div style={row}>
+                {last.qty === 0 ? <B bg="#546e7a" onClick={() => fin('👍 Rien à suivre')}>OK</B> : <B bg="#2e7d32" onClick={() => ajouter(nLa, true)}>Ajouter au suivi ×{nLa}</B>}
+                <button className="btn-ghost" style={{ fontSize: 16 }} onClick={() => setLa(false)}>Retour</button>
+              </div>
+            </div>
+          ) : <div style={row}><B bg="#2e7d32" onClick={() => ajouter(q, false)}>Ajouter au suivi ×{q}</B></div>)}
+        </div>
+      );
+    }
+    function KbRadarDlcPage({ session, products, setTab }) {
+      const showToast = React.useContext(ToastContext);
+      const board = useDlcBoard();
+      const [n, setN] = React.useState(0);
+      const lots = (board.real || []).filter(w => (!w.status || w.status === 'watch') && kbDlcValid(w.dlc)).sort((a, b) => a.dlc.localeCompare(b.dlc) || String(a.produit).localeCompare(String(b.produit)));
+      const suppr = async (w) => {
+        if (!confirm(`Enlever « ${kbProdName(w.produit)} » DLC ${formatDateShort(w.dlc)} du suivi ?`)) return;
+        try { await storage.deleteDoc('dlc_watch', w.id); showToast('Enlevé du suivi'); } catch (e) { showToast('Erreur : ' + e.message); }
+      };
+      return (
+        <div className="stack" style={{ gap: 12 }}>
+          <KbBackToHub setTab={setTab} />
+          <h1 style={{ margin: 0 }}>📡 Radar DLC</h1>
+          <div style={{ fontSize: 16, color: 'var(--ink-soft)' }}>Note la DLC d'une réception, ou une DLC courte vue en rayon. Le produit passera dans « À retirer » au bon moment. Le stock n'est pas modifié.</div>
+          <KbRadarForm key={n} products={products} session={session} board={board} onSaved={() => setN(x => x + 1)} />
+          <div className="card">
+            <h3 style={{ marginBottom: 6 }}>Suivis en ce moment ({lots.length})</h3>
+            {!lots.length && <div style={{ color: 'var(--ink-mute)' }}>Aucune DLC suivie.</div>}
+            {lots.map(w => (
+              <div key={w.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 0', borderTop: '1px solid var(--line)' }}>
+                <b style={{ width: 62, fontSize: 18 }}>{formatDateShort(w.dlc)}</b>
+                <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 16, fontWeight: 700 }}>{kbProdName(w.produit)}</div>
+                  <div style={{ fontSize: 13, color: 'var(--ink-mute)' }}>{kbDlcSourceLabel(w)} {formatDateShort(kbDlcBase(w).from)}{w.createdBy ? ` · ${w.createdBy}` : ''}</div></div>
+                <b style={{ fontSize: 20 }}>×{kbDlcBase(w).qty}</b>
+                {w.radar && !(w.radarAdds || []).length && kbLocalDay(w.createdAt) === board.today && <button className="btn-ghost" aria-label="Enlever" onClick={() => suppr(w)}>✕</button>}
+              </div>))}
+          </div>
+        </div>
+      );
+    }
+
     // ---- Page « À retirer » (Prépa › DLC & suivi › DLC) ----
     function DlcWatchPage({ session, products, catalogue }) {
       const showToast = React.useContext(ToastContext);
@@ -46150,13 +46453,19 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <div style={{ fontSize: 40, fontWeight: 900, lineHeight: 1 }}>{e.n ? '×' + e.n : '?'}</div>
                   </div>
                 </div>
+                <DlcMaybeNone info={e} />
                 {!board.ordersLoaded ? (
                   <div style={{ marginTop: 12, padding: '12px', borderRadius: 14, background: '#e3f2fd', color: '#0d47a1', fontSize: 16, fontWeight: 700, textAlign: 'center' }}>⏳ Attends le chargement des commandes du {formatDateShort(board.nextDistrib)}</div>
                 ) : (
-                <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-                  {e.n > 0 && <BigBtn bg="#ef6c00" onClick={() => ilEnReste(i, e.n)}>🧹 Retirer ×{e.n}</BigBtn>}
-                  {e.n === 0 && e.cmd > 0 && <BigBtn bg="#2e7d32" onClick={() => partCommandes(i)}>🛒 Tout part dans les commandes · rien à retirer</BigBtn>}
-                  <button disabled={busy} onClick={() => setSheet({ i, qty: e.n || 1, expected: e.n || 0 })} style={{ flex: (e.n > 0 || e.cmd > 0) ? '0 0 34%' : 1, minHeight: 64, fontSize: (e.n > 0 || e.cmd > 0) ? 15 : 19, fontWeight: 700, borderRadius: 14, border: '2px solid var(--line)', background: 'var(--bg-card)', color: 'var(--ink)', cursor: 'pointer' }}>✏️ {(e.n > 0 || e.cmd > 0) ? 'Autre quantité' : 'Indiquer la quantité'}</button>
+                <div style={{ marginTop: 12 }}>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    {e.n > 0 && <BigBtn bg="#ef6c00" onClick={() => ilEnReste(i, e.n)}>🧹 Retirer ×{e.n}</BigBtn>}
+                    {e.n === 0 && e.cmd > 0 && <BigBtn bg="#2e7d32" onClick={() => partCommandes(i)}>🛒 Tout part dans les commandes · rien à retirer</BigBtn>}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                    <button disabled={busy} onClick={() => plusEnRayon(i)} style={{ flex: 1, minHeight: 58, fontSize: 17, fontWeight: 700, borderRadius: 14, border: '2px solid #2e7d32', background: '#e8f5e9', color: '#1b5e20', cursor: 'pointer' }}>Plus en rayon</button>
+                    <button disabled={busy} onClick={() => setSheet({ i, qty: e.n || 1, expected: e.n || 0 })} style={{ flex: 1, minHeight: 58, fontSize: 17, fontWeight: 700, borderRadius: 14, border: '2px solid var(--line)', background: 'var(--bg-card)', color: 'var(--ink)', cursor: 'pointer' }}>Il en reste…</button>
+                  </div>
                 </div>
                 )}
               </div>
@@ -50549,6 +50858,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
             {tab === 'prepdispatch' && <><ManquantsMailPanel orders={orders} session={effSession} /><PrepDispatchPage session={effSession} setSession={setSession} /></>}
             {tab === 'pdpreturns' && <PdpReturnsPage session={effSession} catalogue={catalogue} />}
             {tab === 'dlcwatch' && <DlcWatchPage session={effSession} products={products} orders={orders} catalogue={catalogue} />}
+            {tab === 'radardlc' && <KbRadarDlcPage session={effSession} products={products} setTab={setTab} />}
             {tab === 'losses' && <LossesPage session={effSession} catalogue={catalogue} catalogueMeta={catalogueMeta} />}
             {tab === 'suivi' && <PrepSuiviHub setTab={setTab} />}
             {tab === 'printpain' && <PrintPainPage session={effSession} setTab={setTab} />}
@@ -50578,7 +50888,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
               <button className={tab==='prepdispatch'?'active':''} onClick={()=>setTab('prepdispatch')}>
                 <span className="tab-icon">🚚</span>Manquants & ND
               </button>
-              <button className={['suivi','pdpreturns','dlcwatch','losses','printpain','printlabels','printqr','enldestr','muload','cmdload','painpribon','rungisdu','conso','mep'].includes(tab)?'active':''} onClick={()=>setTab('suivi')}>
+              <button className={['suivi','pdpreturns','dlcwatch','radardlc','losses','printpain','printlabels','printqr','enldestr','muload','cmdload','painpribon','rungisdu','conso','mep'].includes(tab)?'active':''} onClick={()=>setTab('suivi')}>
                 <span className="tab-icon" style={{position:'relative'}}>🧰<KbDlcTabDot /></span>Atelier
               </button>
               <button className={tab==='inventory'?'active':''} onClick={()=>setTab('inventory')}>
