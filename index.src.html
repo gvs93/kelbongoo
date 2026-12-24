@@ -830,7 +830,12 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.44';
+    const APP_VERSION = 'V12.45';
+    // V12.45 — (24/12/2026) 📏 RÈGLES DLC, exceptions fournisseur (demande Henry : ajout de Vatierville à J+2).
+    //   • Le producteur se CHOISIT dans la liste du catalogue (plus de nom tapé à la main) .
+    //   • Pour chaque producteur : tous ses produits, ou seulement les produits cochés (exceptions[].produits = [{ id, nom }]). Une règle « produit » passe avant la règle « tous ».
+    //   • Une exception PLUS COURTE que la règle générale est appliquée (ex. J+2 alors que la règle est J+3). Avant : le plus long gagnait, J+2 était ignoré.
+    //   • Bandeau « Pas encore enregistré » tant que « Enregistrer les règles » n'a pas été touché.
     // V12.44 — (24/12/2026) 🎄 VEILLE DE FERMETURE (Henry : jeu. 24 = prépa du sam. 26, le ven. 25 est fermé).
     //   Un jour où TOUS les lieux sont fermés (Lieux & horaires › horaires exceptionnels) est sauté partout :
     //   • prépa : s'ouvre sur la prochaine distribution ouverte (avant : « demain » = 25/12, vide, et y restait) ;
@@ -1902,8 +1907,10 @@
       const d = KB_DLC_RULES_DEFAULT; r = r || {};
       const minDays = Math.max(0, Math.min(15, Math.round(Number(r.minDays)))); 
       const exceptions = (Array.isArray(r.exceptions) ? r.exceptions : d.exceptions)
-        .map(x => ({ nom: String((x && x.nom) || '').trim(), jours: Math.max(0, Math.min(15, Math.round(Number(x && x.jours) || 0))) }))
-        .filter(x => x.nom && x.jours);
+        .map(x => ({ nom: String((x && x.nom) || '').trim(), jours: Math.max(0, Math.min(15, Math.round(Number(x && x.jours) || 0))),
+          // V12.45 — produits cochés ; absent = tous les produits du producteur
+          ...(x && Array.isArray(x.produits) ? { produits: x.produits.slice(0, 300).map(p => ({ id: String((p && p.id) || ''), nom: String((p && p.nom) || '').trim() })).filter(p => p.id || p.nom) } : {}) }))
+        .filter(x => x.nom && x.jours && (!x.produits || x.produits.length));
       const navettes = (Array.isArray(r.navettes) && r.navettes.length ? r.navettes : d.navettes)
         .map(n => ({ dow: Math.round(Number(n.dow)), hour: Math.max(0, Math.min(23, Math.round(Number(n.hour) || 0))), min: Math.max(0, Math.min(59, Math.round(Number(n.min) || 0))) }))
         // V11.62 — navette ROB du vendredi avancée à 14h30 (20/11/2026) : ancien réglage enregistré « vendredi 18h » → 14h30
@@ -2004,11 +2011,19 @@
     }
     const kbNormLoose = (x) => String(x || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
     // DLC mini (jours) qu'un client doit avoir le jour de la distrib pour CE produit
+    // V12.45 — l'exception REMPLACE la règle générale (plus courte ou plus longue) ; règle « produits cochés » avant règle « tous les produits » ;
+    //   deux règles de même niveau : la plus longue (la plus sûre pour le client).
     function kbDlcMinDays(i) {
-      const r = _kbDlcRules; let n = r.minDays;
-      const pr = kbNormLoose(i && i.producteur), pd = kbNormLoose(i && i.produit);
-      for (const x of r.exceptions) { const k = kbNormLoose(x.nom); if (k && (pr.includes(k) || (!pr && pd.includes(k)))) n = Math.max(n, x.jours); }
-      return n;
+      const r = _kbDlcRules; let tous = null, cible = null;
+      const pr = kbNormLoose(i && i.producteur), pd = kbNormLoose(i && i.produit), id = String((i && i.productId) || '');
+      for (const x of r.exceptions) {
+        const k = kbNormLoose(x.nom); if (!k) continue;
+        if (x.produits) {
+          if (pr && !pr.includes(k)) continue;
+          if (x.produits.some(p => (id && p.id === id) || (pd && kbNormLoose(kbProdName(p.nom)) === kbNormLoose(kbProdName(i.produit))))) cible = cible === null ? x.jours : Math.max(cible, x.jours);
+        } else if (pr.includes(k) || (!pr && pd.includes(k))) tous = tous === null ? x.jours : Math.max(tous, x.jours);
+      }
+      return cible !== null ? cible : tous !== null ? tous : r.minDays;
     }
     // Renvoie la DERNIÈRE navette ROB qui part un jour STRICTEMENT antérieur à la DLC
     // et encore à venir par rapport à "now". null si aucune → le produit doit être partagé.
@@ -34979,10 +34994,38 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     // V11.14 — MASTER › PLUS › 📅 RÈGLES DLC (app_config/dlc_rules)
     //   Règles en cours (en clair + simulation des prochains contrôles) et modification.
     // ============================================================
-    function kbDlcThresholdFor(day, ex) {
+    function kbDlcThresholdFor(day, ex) { // ex = {} ou { producteur, produit, productId }
       // 1re DLC conservée en rayon au contrôle de « day » (toutes celles avant sont à retirer)
-      for (let k = 0; k <= 20; k++) { const dlc = addDays(day, k); if (!kbDlcToRemove({ dlc, producteur: ex || '' }, day)) return dlc; }
+      for (let k = 0; k <= 20; k++) { const dlc = addDays(day, k); if (!kbDlcToRemove({ ...(ex || {}), dlc }, day)) return dlc; }
       return null;
+    }
+    function kbDlcExLabel(x) { return x.nom + (x.produits ? ` (${x.produits.length === 1 ? kbProdName(x.produits[0].nom) : x.produits.length + ' produits'})` : ''); }
+    // V12.45 — produits d'une exception : tous, ou seulement ceux cochés
+    function KbDlcExProds({ x, list, onChange }) {
+      const [q, setQ] = React.useState('');
+      const sel = x.produits, isOn = (p) => !!sel && sel.some(y => y.id === p.id);
+      const extra = (sel || []).filter(y => !list.some(p => p.id === y.id)); // produits plus au catalogue : visibles, décochables
+      const all = [...list, ...extra], nq = normalizeText(q), shown = nq ? all.filter(p => normalizeText(p.nom).includes(nq)) : all;
+      const tog = (p) => onChange(isOn(p) ? sel.filter(y => y.id !== p.id) : [...(sel || []), { id: p.id, nom: p.nom }]);
+      const b = (on) => ({ flex: 1, minHeight: 44, fontSize: 15, fontWeight: 700, borderRadius: 10, border: '2px solid ' + (on ? '#2e7d32' : 'var(--line)'), background: on ? '#e8f5e9' : 'var(--bg-card)', color: on ? '#1b5e20' : 'var(--ink)' });
+      return (
+        <div style={{ marginTop: 6 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button aria-pressed={!sel} style={b(!sel)} onClick={() => onChange(null)}>Tous les produits ({list.length})</button>
+            <button aria-pressed={!!sel} style={b(!!sel)} onClick={() => { if (!sel) onChange([]); }}>Choisir{sel ? ` (${sel.length})` : ''}</button>
+          </div>
+          {sel && (
+            <div style={{ border: '2px solid var(--line)', borderRadius: 10, marginTop: 6, padding: 8 }}>
+              {all.length > 8 && <input value={q} onChange={e => setQ(e.target.value)} placeholder="Chercher un produit…" style={{ fontSize: 16, padding: '8px 10px', width: '100%', boxSizing: 'border-box', marginBottom: 6 }} />}
+              <div style={{ maxHeight: 280, overflowY: 'auto' }}>
+                {shown.map(p => <label key={p.id} style={{ display: 'flex', gap: 10, alignItems: 'center', minHeight: 44, fontSize: 16, borderTop: '1px solid var(--line)' }}><input type="checkbox" checked={isOn(p)} onChange={() => tog(p)} style={{ width: 24, height: 24, flexShrink: 0 }} /><span>{kbProdName(p.nom)}</span></label>)}
+                {!shown.length && <div style={{ padding: 8, color: 'var(--ink-mute)' }}>Aucun produit.</div>}
+              </div>
+            </div>
+          )}
+          {sel && !sel.length && <div style={{ fontSize: 14, fontWeight: 700, color: '#c62828', marginTop: 2 }}>⚠️ Coche au moins un produit</div>}
+        </div>
+      );
     }
     function KbDlcRulesPage({ session }) {
       const showToast = React.useContext(ToastContext);
@@ -34990,21 +35033,36 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [f, setF] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
       React.useEffect(() => { kbDlcRulesLoad(true).then(r => setF(JSON.parse(JSON.stringify(r)))); }, []);
+      // V12.45 — catalogue (même source que l'inventaire) : produits [{ id, nom, prod }] ; null = chargement
+      const [cat, setCat] = React.useState(null);
+      React.useEffect(() => {
+        let stop = false;
+        readCache('products').then(d => { if (!stop) setCat(Object.entries(d || {}).map(([id, p]) => ({ id: String(id), nom: String((p && p.name) || '').trim(), prod: String((p && p.producer) || '').trim() })).filter(p => p.nom && p.prod).sort((a, b) => a.nom.localeCompare(b.nom, 'fr'))); })
+          .catch(() => { if (!stop) setCat([]); });
+        return () => { stop = true; };
+      }, []);
+      const prods = React.useMemo(() => cat && [...new Set(cat.map(p => p.prod))].sort((a, b) => a.localeCompare(b, 'fr')), [cat]);
+      const prodsOf = (nom) => { const k = kbNormLoose(nom); return k ? (cat || []).filter(p => kbNormLoose(p.prod).includes(k)) : []; };
+      const setEx = (k, patch) => setF(o => ({ ...o, exceptions: o.exceptions.map((y, j) => { if (j !== k) return y; const z = { ...y, ...patch }; if (z.produits === null) delete z.produits; return z; }) }));
       const today = todayKey();
       const sim = React.useMemo(() => {
         const out = []; let d = today;
         for (let k = 0; k < 8 && out.length < 4; k++, d = addDays(d, 1)) {
           if (!rules.checkDow.includes(kbDow(d))) continue;
-          const keep = kbDlcThresholdFor(d, '');
+          const keep = kbDlcThresholdFor(d);
           const nd = kbNextDistribDay(d);
           const base = addDays(nd, rules.minDays);
-          out.push({ d, nd, keep, early: keep && keep > base, ex: rules.exceptions.map(x => ({ nom: x.nom, keep: kbDlcThresholdFor(d, x.nom) })) });
+          out.push({ d, nd, keep, early: keep && keep > base, ex: rules.exceptions.map(x => ({ nom: kbDlcExLabel(x), keep: kbDlcThresholdFor(d, x.produits ? { producteur: x.nom, produit: x.produits[0].nom, productId: x.produits[0].id } : { producteur: x.nom }) })) });
         }
         return out;
       }, [rules, today]);
       if (!f) return <p style={{ color: 'var(--ink-mute)' }}>Chargement…</p>;
       const set = (k, v) => setF(o => ({ ...o, [k]: v }));
+      const cmpF = (o) => { const c = kbDlcRulesNorm({ ...o, navV1162: true, minDays: Number(o.minDays) }); return JSON.stringify([c.minDays, c.exceptions, c.navettes, c.checkDow, c.anticipe, c.robTot, c.navJour, c.pdpRet]); };
+      const dirty = cmpF(f) !== cmpF(rules); // V12.45
       const save = async () => {
+        const vide = (f.exceptions || []).find(x => x.nom && x.produits && !x.produits.length);
+        if (vide) { showToast(`${vide.nom} : coche au moins un produit, ou « Tous les produits »`); return; }
         setBusy(true);
         try {
           const clean = kbDlcRulesNorm({ ...f, minDays: Number(f.minDays) });
@@ -35032,7 +35090,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <div style={{ ...big, fontSize: 20, marginBottom: 8 }}>✅ Règles en cours</div>
             <div style={{ fontSize: 16, lineHeight: 1.6 }}>
               <div>👤 Le client doit avoir une DLC ≥ <b>J+{rules.minDays}</b> le jour de sa distribution.</div>
-              {rules.exceptions.map((x, k) => <div key={k}>📏 <b>{x.nom}</b> : DLC ≥ <b>J+{x.jours}</b></div>)}
+              {rules.exceptions.map((x, k) => <div key={k}>📏 <b>{x.nom}</b>{x.produits ? ` (${x.produits.map(p => kbProdName(p.nom)).join(', ')})` : ' (tous les produits)'} : DLC ≥ <b>J+{x.jours}</b></div>)}
               <div>🚚 Navettes ROB : <b>{rules.navettes.map(kbNavLabel).join(' · ')}</b></div>
               <div>🧹 Contrôle « À retirer » du matin : <b>{rules.checkDow.slice().sort().map(d => KB_DOW_FR[d]).join(', ')}</b></div>
               <div>⏩ Anticipation avant un trou sans navette : <b>{rules.anticipe ? 'OUI' : 'non'}</b> {rules.anticipe && <span style={{ color: 'var(--ink-mute)' }}>(ex. vendredi : on retire ce qui serait perdu mardi)</span>}</div>
@@ -35048,7 +35106,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               <div key={x.d} style={{ padding: '8px 0', borderTop: '1px solid var(--line)', fontSize: 16 }}>
                 <b style={{ textTransform: 'capitalize' }}>{dayLabelShort(x.d)}</b> (distrib du {formatDateShort(x.nd)}) → on retire toute DLC <b>avant le {x.keep ? formatDateShort(x.keep) : '?'}</b>
                 {x.early && <span style={{ color: '#6e4a9c', fontWeight: 700 }}> · ⏩ anticipé (dernière navette avant le trou)</span>}
-                {x.ex.map(e => <div key={e.nom} style={{ fontSize: 14, color: '#6e4a9c' }}>📏 {e.nom} : avant le {e.keep ? formatDateShort(e.keep) : '?'}</div>)}
+                {x.ex.map((e, ei) => <div key={ei} style={{ fontSize: 14, color: '#6e4a9c' }}>📏 {e.nom} : avant le {e.keep ? formatDateShort(e.keep) : '?'}</div>)}
               </div>
             ))}
           </div>
@@ -35060,10 +35118,21 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <div>
               <div style={big}>📏 Exceptions fournisseur</div>
               {(f.exceptions || []).map((x, k) => (
-                <div key={k} style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
-                  <input value={x.nom} placeholder="Fournisseur" onChange={e => set('exceptions', f.exceptions.map((y, j) => j === k ? { ...y, nom: e.target.value } : y))} style={{ ...inp, flex: 1 }} />
+                <div key={k} style={{ marginTop: 8 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  {prods && prods.length ? (
+                    <select aria-label="Producteur" value={x.nom} onChange={e => setEx(k, { nom: e.target.value, produits: null })} style={{ ...inp, flex: 1, minWidth: 0 }}>
+                      <option value="">— Choisir le producteur —</option>
+                      {x.nom && !prods.includes(x.nom) && <option value={x.nom}>{x.nom}</option>}
+                      {prods.map(p => <option key={p} value={p}>{p}</option>)}
+                    </select>
+                  ) : <input value={x.nom} placeholder={prods ? 'Fournisseur' : 'Chargement…'} aria-label="Producteur" onChange={e => set('exceptions', f.exceptions.map((y, j) => j === k ? { ...y, nom: e.target.value } : y))} style={{ ...inp, flex: 1, minWidth: 0 }} />}
                   <span style={big}>J+</span><input type="number" min="1" max="15" value={x.jours} onChange={e => set('exceptions', f.exceptions.map((y, j) => j === k ? { ...y, jours: e.target.value } : y))} style={{ ...inp, width: 70 }} />
                   <button className="btn-secondary" onClick={() => set('exceptions', f.exceptions.filter((_, j) => j !== k))}>🗑️</button>
+                </div>
+                {prods && prods.length > 0 && x.nom && (prodsOf(x.nom).length || x.produits
+                  ? <KbDlcExProds key={x.nom} x={x} list={prodsOf(x.nom)} onChange={v => setEx(k, { produits: v })} />
+                  : <div style={{ fontSize: 14, fontWeight: 700, color: '#c62828', marginTop: 2 }}>⚠️ Aucun produit du catalogue à ce nom : choisis le producteur dans la liste</div>)}
                 </div>
               ))}
               <button className="btn-secondary" style={{ marginTop: 6 }} onClick={() => set('exceptions', [...(f.exceptions || []), { nom: '', jours: 4 }])}>➕ Ajouter un fournisseur</button>
@@ -35107,7 +35176,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               📅 Navette le jour même de la DLC : envoyer quand même à ROB (ex. aujourd'hui mardi, DLC mercredi → navette de mercredi). Le BL du magasin l'indique en rouge : sticker −50 %, photo, WhatsApp à Henry.
             </label>
 
-            <button className="btn-primary" disabled={busy} onClick={save} style={{ minHeight: 56, fontSize: 19 }}>{busy ? 'Enregistrement…' : '💾 Enregistrer les règles'}</button>
+            {dirty && <div style={{ background: '#fff3e0', border: '2px solid #ef6c00', borderRadius: 12, padding: '10px 12px', fontSize: 16, fontWeight: 700, color: '#6d4c00' }}>⚠️ Pas encore enregistré : touche « Enregistrer les règles ».</div>}
+            <button className="btn-primary" disabled={busy} onClick={save} style={{ minHeight: 56, fontSize: 19, position: dirty ? 'sticky' : 'static', bottom: 12 }}>{busy ? 'Enregistrement…' : '💾 Enregistrer les règles'}</button>
           </div>
         </div>
       );
@@ -46192,7 +46262,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [busy, setBusy] = React.useState(false);
       const today = board.today;
       const dlcOk = kbDlcValid(dlc);
-      const willRemove = dlcOk && kbDlcToRemove({ dlc }, today);
+      const pSel = (products || []).find(x => `${x.producteur}|${x.produit}` === productKey); // V12.45 — message = même règle fournisseur que la liste
+      const willRemove = dlcOk && kbDlcToRemove({ dlc, producteur: pSel ? pSel.producteur : '', produit: pSel ? pSel.produit : productKey.replace(/^FREE:/, ''), productId: (pSel && (pSel.id || pSel.productId)) || '' }, today);
       const valider = async () => {
         if (!productKey) { showToast('Choisis le produit'); return; }
         if (!dlcOk) { showToast('Indique la DLC'); return; }
@@ -46553,7 +46624,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     {i.producteur && <div style={{ fontSize: 14, color: 'var(--ink-mute)' }}>{i.producteur}</div>}
                     <span style={{ display: 'inline-block', marginTop: 6, background: d != null && d <= 0 ? '#c62828' : '#b26a00', color: '#fff', borderRadius: 10, padding: '4px 12px', fontWeight: 700, fontSize: 17 }}>DLC {kbDlcFmt(i.dlc, today)} · {tag}</span>
                     <DlcRotationLine info={e} today={today} full={!!(session && (session.role === 'master' || session.isMaster))} />
-                    {i.need > kbDlcRules().minDays && <div style={{ fontSize: 14, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>📏 Règle fournisseur : DLC client ≥ J+{i.need}</div>}
+                    {i.need !== kbDlcRules().minDays && <div style={{ fontSize: 14, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>📏 Règle fournisseur : DLC client ≥ J+{i.need}</div>}
                     {i.early && <div style={{ fontSize: 15, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>⏩ Plus vendable au prochain contrôle ({formatDateShort(i.early.nextCheck)}) → part à ROB aujourd'hui ({i.early.navette.label})</div>}
                   </div>
                   <div style={{ textAlign: 'center', minWidth: 86, background: '#c62828', color: '#fff', borderRadius: 14, padding: '6px 8px' }}>
