@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.43) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.44) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -748,7 +748,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.43';
+const APP_VERSION = 'V12.44';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -800,7 +800,7 @@ function kbLieuDays(code, L) {
 let __kbLieuxSig = '';
 let KB_LIEUX_EXC = {};
 function kbExcClean(exc) {
-  const t = todayKey(),
+  const t = addDays(todayKey(), -60),
     out = {};
   Object.keys(exc || {}).forEach(d => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || d < t) return;
@@ -949,6 +949,28 @@ function kbDlcRulesNorm(r) {
 }
 function kbNavDayOk(d, dlc) {
   return d < dlc || !!(_kbDlcRules && _kbDlcRules.navJour) && d.getTime() === dlc.getTime();
+}
+let _kbNavNo = '';
+function kbNavOpen(d) {
+  const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return k !== _kbNavNo && !kbAllClosed(k);
+}
+function kbNavsOn(d) {
+  if (!kbNavOpen(d)) return [];
+  const L = NAVETTE_ROB.filter(n => n.dow === d.getDay()),
+    c = kbTourCfg();
+  const isToday = d.toDateString() === new Date().toDateString();
+  if (!L.length || !isToday || !c.on || !c.sites.includes('ROB') || !kbTourEve()) return L;
+  const [hour, min] = kbTourHm(kbTourEff(c).depart, [12, 0]),
+    n = {
+      dow: d.getDay(),
+      hour,
+      min
+    };
+  return [{
+    ...n,
+    label: kbNavLabel(n)
+  }];
 }
 function kbNavJour() {
   return !!(_kbDlcRules && _kbDlcRules.navJour);
@@ -1114,7 +1136,7 @@ function lastNavetteBeforeDLC(dlcKey, now) {
     const d = new Date(now);
     d.setHours(0, 0, 0, 0);
     d.setDate(d.getDate() + i);
-    const navs = NAVETTE_ROB.filter(n => n.dow === d.getDay());
+    const navs = kbNavsOn(d);
     for (const nav of navs) {
       const dep = new Date(d);
       dep.setHours(nav.hour, nav.min || 0, 0, 0);
@@ -1138,7 +1160,7 @@ function kbFirstNavetteBeforeDLC(dlcKey, now) {
     d.setHours(0, 0, 0, 0);
     d.setDate(d.getDate() + i);
     if (!kbNavDayOk(d, dlc)) break;
-    for (const nav of NAVETTE_ROB.filter(n => n.dow === d.getDay())) {
+    for (const nav of kbNavsOn(d)) {
       const dep = new Date(d);
       dep.setHours(nav.hour, nav.min || 0, 0, 0);
       if (dep > now) return {
@@ -4452,7 +4474,10 @@ async function psAutoSync(who) {
   } catch (_) {}
   const autoHour = rc && rc.cutoff_hour != null ? Number(rc.cutoff_hour) : PS_AUTO_HOUR;
   if (!cfg.test && !(rc && rc.test) && new Date().getHours() < autoHour) return null;
-  const dayKey = addDays(todayKey(), 1);
+  try {
+    await kbLieuxLoad();
+  } catch (_) {}
+  const dayKey = kbNextOpenDay(todayKey());
   const st = await storage.getDoc('app_config', 'kbprepa_status');
   if (st && st.dayKey === dayKey && st.at) {
     const age = Date.now() - new Date(st.at).getTime();
@@ -5543,6 +5568,23 @@ let _kbSameDay = {},
 function kbIsSameDay(d) {
   return !!(d && _kbSameDay && _kbSameDay[d]);
 }
+function kbAllClosed(d) {
+  return !!d && (DISTRIB_SCHEDULE[new Date(d + 'T12:00:00').getDay()] || []).length > 0 && !isDistribDay(d);
+}
+function kbNextOpenDay(d) {
+  let x = addDays(d, 1);
+  for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, 1);
+  return x;
+}
+function kbPrepDayFor(d) {
+  let x = addDays(d, -1);
+  if (kbIsSameDay(d)) return x;
+  for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, -1);
+  return x;
+}
+function kbCloseAt(d) {
+  return new Date(kbPrepDayFor(d) + 'T10:00:00').getTime();
+}
 async function kbSameDayLoad(force) {
   if (!force && _kbSameDayAt && Date.now() - _kbSameDayAt < 60000) return _kbSameDay;
   try {
@@ -5571,6 +5613,7 @@ const KB_TOUR_DEF = {
   on: false,
   sites: ['BIC', 'BOR', 'STB', 'TOL', 'ROB'],
   depart: '14:30',
+  departVeille: '12:00',
   debut: '07:00',
   marge: 80,
   margeMu: 70
@@ -5608,6 +5651,16 @@ function kbTourHm(t, def) {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(t || ''));
   return m ? [Number(m[1]), Number(m[2])] : def;
 }
+function kbTourEve() {
+  const t = todayKey();
+  return kbAllClosed(addDays(t, 1)) && kbDowOf(kbNextOpenDay(t)) === 6;
+}
+function kbTourEff(c) {
+  return c && kbTourEve() ? {
+    ...c,
+    depart: c.departVeille || KB_TOUR_DEF.departVeille
+  } : c;
+}
 function useKbTour() {
   const [c, setC] = React.useState(kbTourCfg());
   React.useEffect(() => {
@@ -5624,7 +5677,7 @@ function useKbTour() {
       clearInterval(iv);
     };
   }, []);
-  return c;
+  return kbTourEff(c);
 }
 setTimeout(() => {
   try {
@@ -5748,6 +5801,23 @@ async function kbHpLoad(force) {
 }
 function kbHpProfile(hp, tour, workDay) {
   const dow = kbDowOf(workDay);
+  if (tour && tour.on && kbAllClosed(addDays(workDay, 1)) && kbDowOf(kbNextOpenDay(workDay)) === 6) {
+    const mn = x => {
+        const [h, m] = kbTourHm(x, [0, 0]);
+        return h * 60 + m;
+      },
+      hm = n => String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0');
+    const base = mn(kbTourCfg().depart),
+      dep = mn(kbTourCfg().departVeille || KB_TOUR_DEF.departVeille),
+      P = hp.tourVendredi;
+    return {
+      key: 'tourVeille',
+      ...P,
+      prepFin: hm(Math.max(mn(P.prepDeb) + 60, mn(P.prepFin) - Math.max(0, base - dep))),
+      muFin: hm(Math.min(mn(P.muFin), dep)),
+      label: 'Veille de fermeture (tournée unique)'
+    };
+  }
   if (tour && tour.on && dow === 4) return {
     key: 'tourJeudi',
     ...hp.tourJeudi
@@ -5859,7 +5929,7 @@ async function kbUpcomingDays(maxDays) {
   days.forEach((d, i) => {
     if (i === 0) return;
     const n = docs[i] && docs[i].orders && docs[i].orders.length || 0;
-    if (n || i === 1) out.push({
+    if (n || d === kbNextOpenDay(t)) out.push({
       day: d,
       count: n,
       today: false
@@ -28077,7 +28147,7 @@ function KbAncienAutoRun({
       if (stop || busy) return;
       busy = true;
       try {
-        for (const d of [todayKey(), addDays(todayKey(), 1)]) {
+        for (const d of [todayKey(), kbNextOpenDay(todayKey())]) {
           const m = await storage.getDoc(`day_${d}_prep`, 'meta').catch(() => null);
           if (!m || !m.closed || m.ancienRun && (m.ancienRun.ok || m.ancienRun.none)) continue;
           if (m.closedAt && Date.now() - Date.parse(m.closedAt) < 3 * 60000) continue;
@@ -28106,7 +28176,7 @@ function KbAncienRunAlert({
   const load = React.useCallback(async () => {
     if (!KB_COHABITATION) return;
     const out = [];
-    for (const d of [todayKey(), addDays(todayKey(), 1)]) {
+    for (const d of [todayKey(), kbNextOpenDay(todayKey())]) {
       const m = await storage.getDoc(`day_${d}_prep`, 'meta').catch(() => null);
       if (!m || !m.closed || m.ancienRun && (m.ancienRun.ok || m.ancienRun.none)) continue;
       if (m.closedAt && Date.now() - Date.parse(m.closedAt) < 20 * 60000) continue;
@@ -30725,7 +30795,8 @@ function MuCard({
   doneCount,
   busyBy
 }) {
-  const coll = 'mu_' + dateKey;
+  const coll = 'mu_' + dateKey,
+    aColl = myActive && myActive._muColl || coll;
   const [phase, setPhase] = React.useState(myActive ? myActive.status === 'paused' ? 'paused' : 'running' : 'idle');
   const [inProgress, setInProgress] = React.useState('');
   const [finalQty, setFinalQty] = React.useState('');
@@ -30761,7 +30832,7 @@ function MuCard({
     if (!myActive) return;
     const elapsed = (myActive.elapsedMs || 0) + (Date.now() - (myActive.startedAt || Date.now()));
     const ip = parseInt(inProgress, 10) || myActive.inProgress || 0;
-    storage.setDoc(coll, myActive.id, {
+    storage.setDoc(aColl, myActive.id, {
       status: 'paused',
       elapsedMs: elapsed,
       pausedAt: Date.now(),
@@ -30771,7 +30842,7 @@ function MuCard({
   };
   const resume = () => {
     if (!myActive) return;
-    storage.setDoc(coll, myActive.id, {
+    storage.setDoc(aColl, myActive.id, {
       status: 'active',
       startedAt: Date.now()
     });
@@ -30781,7 +30852,7 @@ function MuCard({
   const cancel = () => {
     if (!myActive) return;
     if (!confirm('Annuler cette mise en unité ?')) return;
-    storage.deleteDoc(coll, myActive.id);
+    storage.deleteDoc(aColl, myActive.id);
     setPhase('idle');
     setInProgress('');
     setFinalQty('');
@@ -30789,7 +30860,7 @@ function MuCard({
   const saveIp = () => {
     if (!myActive) return;
     const v = parseInt(inProgress, 10);
-    if (!isNaN(v) && v >= 0) storage.setDoc(coll, myActive.id, {
+    if (!isNaN(v) && v >= 0) storage.setDoc(aColl, myActive.id, {
       inProgress: v
     });
   };
@@ -30803,7 +30874,7 @@ function MuCard({
     const done = Math.max(0, parseInt(finalQty, 10) || 0);
     const finishedAt = Date.now();
     const elapsed = (myActive.elapsedMs || 0) + (phase !== 'paused' ? finishedAt - (myActive.startedAt || finishedAt) : 0);
-    storage.setDoc(coll, myActive.id, {
+    storage.setDoc(aColl, myActive.id, {
       status: 'done',
       done,
       finishedAt,
@@ -30833,7 +30904,7 @@ function MuCard({
       if (myActive) {
         if (add > 0) {
           const elapsed = (myActive.elapsedMs || 0) + (myActive.status !== 'paused' ? now - (myActive.startedAt || now) : 0);
-          await storage.setDoc(coll, myActive.id, {
+          await storage.setDoc(aColl, myActive.id, {
             status: 'done',
             done: add,
             finishedAt: now,
@@ -30841,7 +30912,7 @@ function MuCard({
             inProgress: add,
             ruptureEnd: true
           });
-        } else await storage.deleteDoc(coll, myActive.id);
+        } else await storage.deleteDoc(aColl, myActive.id);
       } else if (add > 0) {
         await storage.setDoc(coll, muNewId(), {
           product: name,
@@ -32467,6 +32538,14 @@ function muModeGet(t) {
   return new Date().getHours() < 10 ? 'jour' : 'lendemain';
 }
 function muWorkOf(t, open, mode, tourThu) {
+  const nx = kbNextOpenDay(t);
+  if (nx !== muShiftDate(t, 1) && !(open && mode === 'jour')) return {
+    key: t,
+    extra: muShiftDate(t, 1),
+    target: nx,
+    sameDayOpen: !!open,
+    mode: 'lendemain'
+  };
   if (tourThu && !open) return mode === 'samedi' ? {
     key: muShiftDate(t, 1),
     extra: null,
@@ -32525,8 +32604,14 @@ function useMuWorkDay() {
     setModeSt(m);
   };
   const tour = useKbTour();
-  const tourThu = !!(tour.on && new Date(t0 + 'T12:00:00').getDay() === 4);
-  const w = React.useMemo(() => muWorkOf(todayKey(), open, mode, tourThu), [open, mode, tourThu]);
+  const [lxRev, setLxRev] = React.useState(0);
+  React.useEffect(() => {
+    const f = () => setLxRev(x => x + 1);
+    window.addEventListener('kb-lieux', f);
+    return () => window.removeEventListener('kb-lieux', f);
+  }, []);
+  const tourThu = !!(tour.on && new Date(t0 + 'T12:00:00').getDay() === 4 && !kbAllClosed(muShiftDate(t0, 1)) && !kbAllClosed(muShiftDate(t0, 2)));
+  const w = React.useMemo(() => muWorkOf(todayKey(), open, mode, tourThu), [open, mode, tourThu, lxRev]);
   return {
     ...w,
     setMode
@@ -32605,7 +32690,7 @@ function MuModeSwitch({
     }
   };
   const t = todayKey(),
-    n = muShiftDate(t, 1);
+    n = kbNextOpenDay(t);
   const b = (m, txt, col) => React.createElement("button", {
     onClick: () => {
       if (work.mode !== m) work.setMode(m);
@@ -32668,7 +32753,7 @@ function useMuEntries(dateKey, extraKey, setEntries) {
     if (extraKey && extraKey !== dateKey) u2 = storage.subscribe('mu_' + extraKey, arr => {
       b = {};
       (arr || []).forEach(e => {
-        if (e && e.id !== MU_REEL_DOC && e.status === 'done') b['x_' + extraKey + '_' + e.id] = {
+        if (e && e.id !== MU_REEL_DOC) b['x_' + extraKey + '_' + e.id] = {
           ...e,
           _muColl: 'mu_' + extraKey
         };
@@ -32685,9 +32770,39 @@ function useMuEntries(dateKey, extraKey, setEntries) {
     };
   }, [dateKey, extraKey]);
 }
+function kbMuSub(work, cb) {
+  const ex = muShiftDate(work, 1);
+  if (!kbAllClosed(ex)) return storage.subscribe('mu_' + work, cb);
+  let a = null,
+    b = [];
+  const push = () => {
+    if (a) cb([...a, ...b]);
+  };
+  const u1 = storage.subscribe('mu_' + work, arr => {
+    a = arr || [];
+    push();
+  });
+  const u2 = storage.subscribe('mu_' + ex, arr => {
+    b = (arr || []).filter(e => e && e.id !== MU_REEL_DOC);
+    push();
+  });
+  return () => {
+    try {
+      u1 && u1();
+    } catch (e) {}
+    try {
+      u2 && u2();
+    } catch (e) {}
+  };
+}
+async function kbMuAll(work) {
+  const ex = muShiftDate(work, 1);
+  const [a, b] = await Promise.all([storage.getAll('mu_' + work), kbAllClosed(ex) ? storage.getAll('mu_' + ex).catch(() => []) : []]);
+  return [...(a || []), ...(b || []).filter(e => e && e.id !== MU_REEL_DOC)];
+}
 function muTargetDay(dateKey) {
   const ad = activeDay();
-  return ad && ad > dateKey ? ad : muShiftDate(dateKey, 1);
+  return ad && ad > dateKey && !kbAllClosed(ad) ? ad : kbNextOpenDay(dateKey);
 }
 function muSheetStock(flIdx) {
   const stock = {};
@@ -32707,7 +32822,10 @@ async function muComputeStartStock(dateKey, flIdx, snapToday) {
   };
   const LOOKBACK = 14;
   const dates = [];
-  for (let i = 1; i <= LOOKBACK; i++) dates.push(muShiftDate(dateKey, -i));
+  for (let i = 1; i <= LOOKBACK; i++) {
+    const x = muShiftDate(dateKey, -i);
+    if (!kbAllClosed(x)) dates.push(x);
+  }
   const snaps = await Promise.all(dates.map(d => storage.getDoc('mu_' + d, MU_REEL_DOC).catch(() => null)));
   const snapIdx = snaps.findIndex(x => x && x.items);
   if (snapIdx < 0) {
@@ -32723,7 +32841,7 @@ async function muComputeStartStock(dateKey, flIdx, snapToday) {
   }
   const d = dates[snapIdx],
     snap = snaps[snapIdx];
-  const fait = muFaitFromEntries(await storage.getAll('mu_' + d).catch(() => []));
+  const fait = muFaitFromEntries(await kbMuAll(d).catch(() => []));
   const keys = new Set([...Object.keys(snap.items || {}), ...Object.keys(snap.overrides || {}), ...Object.keys(fait), ...Object.keys(muExactOf(snap) || {})]);
   const stock = {};
   keys.forEach(k => {
@@ -33990,7 +34108,7 @@ function MuDuJourPage({
       fontSize: 13
     },
     onClick: () => {
-      if (confirm('Annuler la rupture de ' + r.product + ' ? Le produit revient dans « à faire ».')) storage.deleteDoc('mu_' + dateKey, r.id);
+      if (confirm('Annuler la rupture de ' + r.product + ' ? Le produit revient dans « à faire ».')) storage.deleteDoc(r._muColl || 'mu_' + dateKey, r.id);
     }
   }, "Annuler"))), React.createElement("div", {
     style: {
@@ -34939,16 +35057,7 @@ function MuDonePage({
   const [editId, setEditId] = React.useState(null);
   const [editVal, setEditVal] = React.useState('');
   const [search, setSearch] = React.useState('');
-  React.useEffect(() => {
-    const u = storage.subscribe(coll, arr => {
-      const map = {};
-      (arr || []).forEach(e => {
-        if (e) map[e.id] = e;
-      });
-      setEntries(map);
-    });
-    return u;
-  }, [coll]);
+  useMuEntries(dateKey, kbAllClosed(muShiftDate(dateKey, 1)) ? muShiftDate(dateKey, 1) : null, setEntries);
   const allDone = React.useMemo(() => Object.values(entries).filter(e => e && e.status === 'done'), [entries]);
   const total = allDone.reduce((s, e) => s + (e.done || 0), 0);
   const q = search.trim() ? muStrip(search.toLowerCase()) : null;
@@ -34967,7 +35076,7 @@ function MuDonePage({
   };
   const saveEdit = e => {
     const v = Math.max(0, parseInt(editVal, 10) || 0);
-    storage.setDoc(coll, e.id, {
+    storage.setDoc(e._muColl || coll, e.id, {
       done: v,
       inProgress: v,
       correctedAt: Date.now(),
@@ -34978,7 +35087,7 @@ function MuDonePage({
   };
   const reopen = e => {
     if (!confirm('Rouvrir « ' + (e.product || '') + ' » pour la reprendre ?\nElle repassera « en cours » dans MU du jour.')) return;
-    storage.setDoc(coll, e.id, {
+    storage.setDoc(e._muColl || coll, e.id, {
       status: 'active',
       operator,
       startedAt: Date.now(),
@@ -34987,7 +35096,7 @@ function MuDonePage({
   };
   const remove = e => {
     if (!confirm('Supprimer la MU « ' + (e.product || '') + ' » (' + (e.done || 0) + ' sachet' + ((e.done || 0) > 1 ? 's' : '') + ') ?\nLe produit repassera « à faire » dans MU du jour.')) return;
-    storage.deleteDoc(coll, e.id);
+    storage.deleteDoc(e._muColl || coll, e.id);
   };
   return React.createElement("div", {
     className: "stack"
@@ -36620,7 +36729,7 @@ function PrintPainPage({
   setTab,
   master
 }) {
-  const [day, setDayRaw] = React.useState(() => master ? addDays(todayKey(), 1) : activeDay());
+  const [day, setDayRaw] = React.useState(() => master ? kbNextOpenDay(todayKey()) : activeDay());
   const touched = React.useRef(false);
   const setDay = v => {
     touched.current = true;
@@ -41397,7 +41506,7 @@ function kbStaleOrdersWhy(distribDay, newestMs, count, prev, nowMs) {
     hour: '2-digit',
     minute: '2-digit'
   });
-  const closeAt = new Date(addDays(distribDay, -1) + 'T10:00:00').getTime();
+  const closeAt = kbCloseAt(distribDay);
   const prevNewest = prev ? new Date(prev.newestOrderAt || 0).getTime() || kbNewestOrderMs((prev.orders || []).filter(o => !o._ps)) : 0;
   const prevAt = prev ? new Date(prev.uploadedAt || 0).getTime() || 0 : 0;
   if (prevNewest && newestMs <= prevNewest && count <= (Number(prev.count) || 0) && nowMs - prevAt > 20 * 60000) return `Ce fichier s'arrête à la commande de ${hm(newestMs)} : il n'a RIEN de plus que le chargement de ${hm(prevAt)} (même fichier ?).`;
@@ -41426,7 +41535,7 @@ function kbMongoFinalCheck(raw, newestMs, closeAt) {
 }
 function kbOrdersFinal(distribDay, d) {
   if (!d || !(d.orders || []).length) return false;
-  const closeAt = new Date(addDays(distribDay, -1) + 'T10:00:00').getTime();
+  const closeAt = kbCloseAt(distribDay);
   const ms = x => new Date(x || 0).getTime() || 0;
   const hasAnc = (d.orders || []).some(o => o && !o._ps && !o._test && o.site !== 'TPM');
   if (hasAnc) {
@@ -44453,7 +44562,7 @@ function PrepSuiviHub({
   const [domTom, setDomTom] = React.useState(null);
   React.useEffect(() => {
     let stop = false;
-    const tm = addDays(day, 1);
+    const tm = kbNextOpenDay(day);
     storage.getDoc(`day_${tm}_orders`, 'data').then(d => {
       if (!stop) setDomTom((d && d.orders || []).filter(o => String(o.site || '').toUpperCase() === 'DOM').length);
     }).catch(() => {
@@ -46374,7 +46483,7 @@ function useKbPace(prepPct, tour) {
       window.removeEventListener('kb:hp', f);
     };
   }, []);
-  React.useEffect(() => storage.subscribe('mu_' + work, arr => {
+  React.useEffect(() => kbMuSub(work, arr => {
     const list = arr || [];
     const snap = list.find(x => x && x.id === MU_REEL_DOC);
     const fb = {};
@@ -46500,7 +46609,7 @@ function useKbPace(prepPct, tour) {
 function KbMuRuptBanner() {
   const [list, setList] = React.useState([]);
   const work = todayKey();
-  React.useEffect(() => storage.subscribe('mu_' + work, arr => setList(Object.values(kbMuRuptMap(arr || [])))), [work]);
+  React.useEffect(() => kbMuSub(work, arr => setList(Object.values(kbMuRuptMap(arr || [])))), [work]);
   if (!list.length) return null;
   return React.createElement("div", {
     style: {
@@ -47187,6 +47296,15 @@ function KbTourSatReader({
       setBusy('');
     }
   };
+  if (kbAllClosed(fri)) return (React.createElement("div", {
+      className: "card",
+      style: {
+        padding: 14,
+        border: '2px solid #5e35b1',
+        fontSize: 15
+      }
+    }, "\uD83C\uDF84 Vendredi ", formatDateShort(fri), " est ferm\xE9 : la pr\xE9pa et la MU du samedi ", formatDateShort(sat), " se font le ", React.createElement("b", null, formatDateShort(kbPrepDayFor(sat))), ". Charge les commandes du samedi normalement ce jour-l\xE0, apr\xE8s 10h.")
+  );
   return React.createElement("div", {
     className: "card",
     style: {
@@ -47264,6 +47382,7 @@ function KbTourneeUniquePage({
         on: !!next.on,
         sites: next.sites,
         depart: next.depart,
+        departVeille: next.departVeille || KB_TOUR_DEF.departVeille,
         debut: next.debut,
         marge: Number(next.marge) || 0,
         margeMu: next.margeMu != null && next.margeMu !== '' ? Number(next.margeMu) || 0 : 70,
@@ -47462,6 +47581,22 @@ function KbTourneeUniquePage({
     onChange: e => setC({
       ...c,
       depart: e.target.value
+    }),
+    onBlur: () => save(c),
+    style: {
+      fontSize: 18,
+      padding: 6
+    }
+  })), React.createElement("label", {
+    style: {
+      fontSize: 14
+    }
+  }, "D\xE9part veille de fermeture", React.createElement("br", null), React.createElement("input", {
+    type: "time",
+    value: c.departVeille || '',
+    onChange: e => setC({
+      ...c,
+      departVeille: e.target.value
     }),
     onBlur: () => save(c),
     style: {
@@ -77295,7 +77430,7 @@ function FlSheetOptions({
   }, o.label));
 }
 async function kbPrepOnDistribDay(day) {
-  const nxt = addDays(day, 1);
+  const nxt = kbNextOpenDay(day);
   try {
     await kbSameDayLoad();
   } catch (_) {}
@@ -80939,7 +81074,8 @@ function kbRungisStops(lieux, day) {
   const S = lieux.sites || {},
     D = kbDepotsMerge(lieux.depots);
   const dow = new Date(day + 'T12:00:00').getDay(),
-    dowT = new Date(addDays(day, 1) + 'T12:00:00').getDay();
+    dayT = kbNextOpenDay(day),
+    dowT = new Date(dayT + 'T12:00:00').getDay();
   const ent = {
     ...D.ENTREPOT
   };
@@ -80969,7 +81105,7 @@ function kbRungisStops(lieux, day) {
     const L = S[c];
     if (!L.rungis) return;
     const days = L.days || [];
-    const forDay = L.rungis === 'midi' ? days.includes(dow) ? day : null : days.includes(dowT) ? addDays(day, 1) : null;
+    const forDay = L.rungis === 'midi' ? days.includes(dow) ? day : null : days.includes(dowT) ? dayT : null;
     if (!forDay) return;
     const hrs = kbLieuHours(lieux, c, forDay);
     shops.push({
@@ -92771,7 +92907,7 @@ const KB_DRV_ENDS = [{
 function kbDrvPickDay(l, lieux) {
   if (l && l.kind === 'roll') {
     const L = lieux && lieux.sites && lieux.sites[l.site];
-    return L && L.rungis === 'veille' ? addDays(l.when, -1) : l.when;
+    return L && L.rungis === 'veille' ? kbPrepDayFor(l.when) : l.when;
   }
   return l && l.when || '';
 }
@@ -97566,7 +97702,7 @@ function AdminPage({
       }
       let finalFields = {};
       {
-        const closeAtL = new Date(addDays(dayKey, -1) + 'T10:00:00').getTime();
+        const closeAtL = kbCloseAt(dayKey);
         if (Date.now() >= closeAtL) {
           const ctl = kbMongoFinalCheck(res.orders, newestMs, closeAtL);
           const prevAt = prevLoad && (prevLoad.ancAt || prevLoad.uploadedAt);
@@ -99363,7 +99499,7 @@ function kbNextCheckDay(today) {
   const dows = _kbDlcRules.checkDow;
   let d = addDays(today, 1);
   for (let k = 0; k < 10; k++) {
-    if (dows.includes(kbDow(d))) return d;
+    if (dows.includes(kbDow(d)) && !kbAllClosed(d)) return d;
     d = addDays(d, 1);
   }
   return null;
@@ -99794,6 +99930,15 @@ function useDlcBoard() {
       real: (items || []).filter(i => !String(i.id || '').startsWith('_'))
     };
     const morning = items.find(i => i.id === kbMorningId(today)) || null;
+    const navAns = items.find(i => i.id === '_nav_' + today) || null;
+    _kbNavNo = navAns && navAns.ok === false ? today : '';
+    const navEve = kbAllClosed(addDays(today, 1));
+    const navNext = navEve ? (_kbNavNo ? NAVETTE_ROB.filter(n => n.dow === new Date().getDay()) : kbNavsOn(new Date())).find(n => new Date().setHours(n.hour, n.min || 0, 0, 0) > Date.now()) : null;
+    const nav = navEve ? {
+      ask: !!navNext && !navAns,
+      ans: navAns,
+      label: navNext ? navNext.label : ''
+    } : null;
     const real = items.filter(i => !String(i.id || '').startsWith('_'));
     const sellable = i => kbDlcValid(i.dlc) && dlcDaysLeft(i.dlc, nextDistrib) >= kbDlcMinDays(i);
     const cmdOf = {};
@@ -99859,6 +100004,7 @@ function useDlcBoard() {
     })) : [];
     return {
       ready: true,
+      nav,
       real,
       list,
       auto,
@@ -101669,7 +101815,24 @@ function DlcMorningPopup({
   if (m0.takenBy && !extra) return null;
   const now = new Date();
   if (!extra && (!_kbDlcRules.checkDow.includes(now.getDay()) || now.getHours() < 5)) return null;
-  const navToday = NAVETTE_ROB.filter(n => n.dow === now.getDay()).map(n => {
+  if (board.nav && board.nav.ask) return (React.createElement("div", {
+      className: "modal-backdrop",
+      style: {
+        zIndex: 3000,
+        alignItems: 'center'
+      }
+    }, React.createElement("div", {
+      className: "modal",
+      style: {
+        maxWidth: 520,
+        borderRadius: 18
+      }
+    }, React.createElement(DlcNavAsk, {
+      session: session,
+      board: board
+    })))
+  );
+  const navToday = kbNavsOn(now).map(n => {
     const d = new Date(now);
     d.setHours(n.hour, n.min || 0, 0, 0);
     return {
@@ -102494,6 +102657,111 @@ function KbRadarDlcPage({
     onClick: () => suppr(w)
   }, "\u2715")))));
 }
+function DlcNavAsk({
+  session,
+  board
+}) {
+  const showToast = React.useContext(ToastContext);
+  const [busy, setBusy] = React.useState(false);
+  const nav = board.nav;
+  if (!nav || !nav.ask && !nav.ans) return null;
+  const set = async ok => {
+    setBusy(true);
+    try {
+      await storage.setDoc('dlc_watch', '_nav_' + board.today, {
+        id: '_nav_' + board.today,
+        day: board.today,
+        ok,
+        by: session && session.name || '—',
+        at: new Date().toISOString()
+      });
+    } catch (e) {
+      showToast('Erreur : ' + e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const change = async () => {
+    if (nav.ans.ok && board.done.some(i => i.status === 'rob' && i.navetteDate === board.today)) {
+      showToast("Des produits sont déjà en zone ROB pour aujourd'hui : annule-les d'abord dans « Traités aujourd'hui »");
+      return;
+    }
+    await set(!nav.ans.ok);
+  };
+  if (nav.ans) return React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 10,
+      flexWrap: 'wrap',
+      border: '2px solid #6e4a9c',
+      borderRadius: 14,
+      padding: '8px 12px',
+      background: '#f3edfb',
+      color: '#4a148c',
+      fontSize: 16,
+      fontWeight: 700
+    }
+  }, React.createElement("span", {
+    style: {
+      flex: 1
+    }
+  }, nav.ans.ok ? "🚚 Navette ROB aujourd'hui : OUI" : "🚚 Pas de navette ROB aujourd'hui", " ", React.createElement("span", {
+    style: {
+      fontSize: 13,
+      fontWeight: 600
+    }
+  }, "(", nav.ans.by, " ", kbHhmm(nav.ans.at), ")")), nav.label && React.createElement("button", {
+    className: "btn-ghost",
+    disabled: busy,
+    style: {
+      fontSize: 15
+    },
+    onClick: change
+  }, "Changer"));
+  const b = (ok, txt, bg) => React.createElement("button", {
+    disabled: busy,
+    onClick: () => set(ok),
+    style: {
+      flex: 1,
+      minHeight: 76,
+      fontSize: 26,
+      fontWeight: 900,
+      borderRadius: 14,
+      border: 'none',
+      background: bg,
+      color: '#fff',
+      cursor: 'pointer'
+    }
+  }, txt);
+  return React.createElement("div", {
+    style: {
+      border: '4px solid #6e4a9c',
+      borderRadius: 16,
+      padding: '16px 14px',
+      background: '#f3edfb',
+      color: '#4a148c'
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 26,
+      fontWeight: 900,
+      lineHeight: 1.2
+    }
+  }, "\uD83D\uDE9A Navette ROB aujourd'hui ?"), React.createElement("div", {
+    style: {
+      fontSize: 17,
+      fontWeight: 600,
+      margin: '8px 0 14px',
+      lineHeight: 1.35
+    }
+  }, "Demain c'est ferm\xE9. Pr\xE9vue : ", nav.label, ". Demande si elle passe vraiment.", React.createElement("br", null), "Si oui, on retire aussi les DLC trop courtes pour la suite."), React.createElement("div", {
+    style: {
+      display: 'flex',
+      gap: 10
+    }
+  }, b(true, 'OUI', '#2e7d32'), b(false, 'NON', '#c62828')));
+}
 function DlcWatchPage({
   session,
   products,
@@ -102737,6 +103005,9 @@ function DlcWatchPage({
   }), React.createElement(DlcCorrectionPanel, {
     session: session,
     board: board
+  }), board.ready && board.ordersLoaded && React.createElement(DlcNavAsk, {
+    session: session,
+    board: board
   }), board.ready && board.ordersLoaded && board.total > 0 && React.createElement("div", {
     style: {
       fontSize: 14,
@@ -102833,7 +103104,7 @@ function DlcWatchPage({
     },
     disabled: busy,
     onClick: renvoyerRecap
-  }, "\u2709\uFE0F ", board.morning && board.morning.mailSentAt ? 'Renvoyer' : 'Envoyer', " le r\xE9cap")), board.list.map(i => {
+  }, "\u2709\uFE0F ", board.morning && board.morning.mailSentAt ? 'Renvoyer' : 'Envoyer', " le r\xE9cap")), !(board.nav && board.nav.ask && board.ordersLoaded) && board.list.map(i => {
     const e = kbDlcInfo(i, lv, sales);
     const d = i.days;
     const autres = [...new Set(board.list.filter(x => x.id !== i.id && x.dlc !== i.dlc && kbDlcValid(x.dlc) && kbDlcSameProd(x, i)).map(x => kbDlcFmt(x.dlc, today)))];
@@ -105683,7 +105954,7 @@ function PrepHistoryView() {
       };
       let ps = null;
       if (raw.orders.length) {
-        const muArr = await storage.getAll('mu_' + addDays(day, -1)).catch(() => []);
+        const muArr = await kbMuAll(kbPrepDayFor(day)).catch(() => []);
         ps = kbPsCompute(day, raw.orders, raw.prepArr, raw.logArr, muArr);
         const ca = await storage.getDoc('ca_history', day).catch(() => null);
         ps.caReel = ca && ca.totals && ca.totals.reel ? ca.totals.reel : 0;
@@ -106439,7 +106710,7 @@ function kbPsCompute(day, orders, prepArr, logArr, muArr) {
     day,
     src: useLog ? 'log' : 'etat',
     at: Date.now(),
-    muDay: addDays(day, -1),
+    muDay: kbPrepDayFor(day),
     nOrders: idx.n,
     nLines: idx.lines,
     nUnits: idx.units,
@@ -106629,7 +106900,7 @@ async function kbPsDay(day, force) {
     } catch (_) {}
     return null;
   }
-  const [prepArr, logArr, muArr] = await Promise.all([storage.getAll(`day_${day}_prep`).catch(() => []), storage.getAll(`day_${day}_preplog`).catch(() => []), storage.getAll('mu_' + addDays(day, -1)).catch(() => [])]);
+  const [prepArr, logArr, muArr] = await Promise.all([storage.getAll(`day_${day}_prep`).catch(() => []), storage.getAll(`day_${day}_preplog`).catch(() => []), kbMuAll(kbPrepDayFor(day)).catch(() => [])]);
   const s = kbPsCompute(day, orders, prepArr, logArr, muArr);
   const ca = await storage.getDoc('ca_history', day).catch(() => null);
   s.caReel = ca && ca.totals && ca.totals.reel ? ca.totals.reel : 0;
@@ -113427,6 +113698,9 @@ function App() {
       const t = todayKey();
       let open = false;
       try {
+        if (first) await kbLieuxLoad();
+      } catch (_) {}
+      try {
         await kbSameDayLoad(first);
         open = await kbSameDayOpen(t);
       } catch (_) {}
@@ -113442,8 +113716,8 @@ function App() {
         return;
       }
       first = false;
-      if (ad > t) return;
-      setActiveDay(addDays(t, 1));
+      if (ad > t && !kbAllClosed(ad)) return;
+      setActiveDay(kbNextOpenDay(t));
     };
     check();
     const t = setInterval(check, 5 * 60000);
