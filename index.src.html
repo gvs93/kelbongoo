@@ -830,7 +830,18 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.45';
+    const APP_VERSION = 'V12.46';
+    // V12.46 — (24/12/2026) 🚚 « LA NAVETTE EST PARTIE ? » + UN SEUL MAIL DLC (demande Henry ; cas réel 24/12, Mamadou : produits « pas vus » notés après 12h → rien ne s'affichait)
+    //   1. L'heure de la navette n'est plus prise au mot : quand la réponse change la consigne, une fenêtre demande « déjà partie ? » (dlc_watch/_navgo_<jour>).
+    //      OUI = plus d'envoi aujourd'hui : prochaine navette avant la DLC, sinon partage équipe. NON = part à ROB aujourd'hui (redemandé après 45 min).
+    //   2. « Pas vu à l'inventaire », Radar DLC et Pertes : à la fin, UNE consigne plein écran à valider (retire-le → ROB / partage · laisse-le en rayon).
+    //      Même produit + même DLC déjà notés → « c'est le même ? ».
+    //   3. Pertes › + Ajouter : « DLC courte ou retrouvé » (l'appli décide) ou « Abîmé, cassé, autre » (comme avant).
+    //      Une perte saisie avec une DLC ferme le lot suivi du même produit et de la même DLC (plus de retour dans « À retirer »).
+    //   4. Mail DLC + feuille : toutes les pertes saisies à la main depuis le mail d'avant (date de SAISIE, plus le jour de distribution), même déjà archivées.
+    //   5. Rapport hebdo des pertes : réservé au Master, avec confirmation.
+    //   6. Fin du mail DLC : bilan de la semaine (sortis par la liste / à la main) et pourquoi ces produits n'étaient pas dans « À retirer ».
+    //   Cause du 24/12 : à 12h pile la liste (58 produits) s'est vidée, l'appli croyant la navette partie, et a annoncé « tout a été traité ».
     // V12.45 — (24/12/2026) 📏 RÈGLES DLC, exceptions fournisseur (demande Henry : ajout de Vatierville à J+2).
     //   • Le producteur se CHOISIT dans la liste du catalogue (plus de nom tapé à la main) .
     //   • Pour chaque producteur : tous ses produits, ou seulement les produits cochés (exceptions[].produits = [{ id, nom }]). Une règle « produit » passe avant la règle « tous ».
@@ -1930,7 +1941,34 @@
     let _kbNavNo = ''; // jour où l'équipe a répondu « pas de navette ROB aujourd'hui »
     function kbNavOpen(d) { const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; return k !== _kbNavNo && !kbAllClosed(k); }
     // navettes ROB d'un jour : aucune si fermé ; veille de fermeture = le camion de la tournée unique, s'il passe à ROB
+    // V12.46 — réponse de l'équipe : { day, gone: true } = partie · { day, until: ms } = pas encore partie (valable jusqu'à until)
+    let _kbNavGo = null;
+    function kbNavGoFrom(doc, today) {
+      if (!doc || doc.day !== today) return null;
+      return doc.state === 'partie' ? { day: today, gone: true } : { day: today, until: new Date(doc.at).getTime() + 45 * 60000 };
+    }
     function kbNavsOn(d) {
+      const L = kbNavsBase(d);
+      if (!L.length || !_kbNavGo || _kbNavGo.day !== todayKey() || d.toDateString() !== new Date().toDateString()) return L;
+      if (_kbNavGo.gone) return [];
+      return _kbNavGo.until > Date.now() ? L.map(n => ({ ...n, hour: 23, min: 59 })) : L; // le libellé garde l'heure prévue
+    }
+    // Calcule fn() comme si la navette du jour était partie (true) ou pas (false)
+    function kbNavAs(gone, fn) { const o = _kbNavGo; _kbNavGo = gone ? { day: todayKey(), gone: true } : { day: todayKey(), until: Date.now() + 60000 }; try { return fn(); } finally { _kbNavGo = o; } }
+    // Faut-il demander ? navette prévue aujourd'hui, pas de réponse valable, et la réponse change la consigne de ce lot
+    function kbNavAskFor(i) {
+      if (!i || !kbDlcValid(i.dlc) || !kbNavsBase(new Date()).length) return false;
+      if (_kbNavGo && _kbNavGo.day === todayKey() && (_kbNavGo.gone || _kbNavGo.until > Date.now())) return false;
+      const c = () => { const t = kbDlcToRemove(i, todayKey()); const v = kbRouteRetrait(i.dlc, new Date()); return t ? v.dest + (v.navette ? v.navette.date : '') : 'rayon'; };
+      return kbNavAs(true, c) !== kbNavAs(false, c);
+    }
+    function kbNavPassed() { return kbNavsBase(new Date()).some(n => new Date().setHours(n.hour, n.min || 0, 0, 0) <= Date.now()); }
+    async function kbNavGoSet(state, by) {
+      const day = todayKey(), doc = { id: '_navgo_' + day, day, state, by: by || '—', at: new Date().toISOString() };
+      _kbNavGo = kbNavGoFrom(doc, day);
+      await storage.setDoc('dlc_watch', doc.id, doc);
+    }
+    function kbNavsBase(d) {
       if (!kbNavOpen(d)) return [];
       const L = NAVETTE_ROB.filter(n => n.dow === d.getDay()), c = kbTourCfg();
       const isToday = d.toDateString() === new Date().toDateString();
@@ -35264,6 +35302,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (w.outcome === 'commandes') return 'parti dans les commandes';
       if (w.outcome === 'rob' || w.status === 'rob') return 'retiré → ROB';
       if (w.outcome === 'partage' || w.status === 'perte') return 'retiré → partage équipe';
+      if (w.status === 'pertes') return 'sorti par Pertes';
       if (w.status === 'ecoule') return 'écoulé';
       return String(w.status);
     }
@@ -36971,11 +37010,13 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       );
     }
 
-    function LossesPage({ session, catalogue, catalogueMeta }) {
+    function LossesPage({ session, catalogue, catalogueMeta, products, setTab }) {
       const showToast = React.useContext(ToastContext);
       const [losses, setLosses] = React.useState([]);
       const [sentWeeks, setSentWeeks] = React.useState([]);
       const [showForm, setShowForm] = React.useState(false);
+      const [choix, setChoix] = React.useState('');      // V12.46 — '' | 'ask' | 'dlc'
+      const isMaster = !!(session && (session.isMaster || session._masterView || session.role === 'master'));
       const [showFl, setShowFl] = React.useState(false); // V10.47 — envoi F&L Montreuil en lot
       const [editing, setEditing] = React.useState(null);
       const [busy, setBusy] = React.useState(false);
@@ -37019,6 +37060,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [confirmingSent, setConfirmingSent] = React.useState(false);
 
       const handleSendToManager = async () => {
+        if (!isMaster) return;
+        if (!confirm(`Envoyer le rapport de la semaine à rr@ et hg@ ?\n\n${weekLosses.length} perte(s) seront archivées.`)) return;
         if (weekLosses.length === 0) { showToast('Aucune perte cette semaine'); return; }
         if (!window.jspdf) { showToast('PDF non disponible, recharge la page'); return; }
         setBusy(true);
@@ -37110,15 +37153,17 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <h1>Pertes</h1>
             <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
               <button className="btn-secondary" onClick={() => setShowFl(true)} style={{borderColor:'#1565c0',color:'#1565c0',fontWeight:700}}>🥬 Saisir le F&L à envoyer à Montreuil</button>
-              <button className="btn-primary" disabled={!catalogue || catalogue.length === 0} onClick={() => { setEditing(null); setShowForm(true); }}>
+              <button className="btn-primary" disabled={!catalogue || catalogue.length === 0} onClick={() => setChoix('ask')}>
                 + Ajouter
               </button>
             </div>
           </div>
           <p style={{color:'var(--ink-soft)',fontSize:13,marginTop:-8}}>
             Semaine du <strong>{formatDateShort(week.mondayDate)} au {formatDateShort(week.fridayDate)}</strong>.
-            Saisie possible toute la semaine, envoi vendredi.
+            Tout ce qui est saisi ici part dans le mail « DLC du jour ».
           </p>
+          {choix === 'ask' && <KbLossChoix onDlc={() => setChoix('dlc')} onAutre={() => { setChoix(''); setEditing(null); setShowForm(true); }} onFl={() => { setChoix(''); setShowFl(true); }} onClose={() => setChoix('')} />}
+          {choix === 'dlc' && <KbLossDlc products={products && products.length ? products : catalogue} session={session} setTab={setTab} onClose={() => setChoix('')} />}
 
           {/* V10.52 — vendredi : rappel F&L invendu à envoyer à Robespierre avant la navette ROB 18h */}
           {new Date().getDay() === 5 && (() => {
@@ -37128,7 +37173,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
               <div className="card" style={{border:'2px solid #1565c0',background:'#e3f2fd'}}>
                 <div style={{fontSize:15,fontWeight:700,color:'#0d47a1'}}>🥬 Vendredi : F&L invendu → Robespierre</div>
                 <div style={{fontSize:13,color:'var(--ink-soft)',margin:'4px 0 10px'}}>
-                  {flDone.length ? `✓ Déjà saisi : ${flDone.length} produit${flDone.length > 1 ? 's' : ''} · ${flTot.toFixed(2)} €. Tu peux compléter.` : 'À saisir avant la navette ROB de 18h, puis envoyer le rapport pertes.'}
+                  {flDone.length ? `✓ Déjà saisi : ${flDone.length} produit${flDone.length > 1 ? 's' : ''} · ${flTot.toFixed(2)} €. Tu peux compléter.` : 'À saisir avant la navette ROB.'}
                 </div>
                 <button className="btn-primary btn-block" style={{background:'#1565c0',borderColor:'#1565c0'}} onClick={() => setShowFl(true)}>
                   {flDone.length ? 'Compléter l\'envoi F&L' : 'Saisir le F&L envoyé à Montreuil'}
@@ -37167,18 +37212,17 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             </div>
           )}
 
-          {T.achat > 0 && (
+          {T.achat > 0 && isMaster && (
             <div className="card" style={{background:'var(--master-soft)',border:'1px solid var(--master)'}}>
               <h3 style={{color:'var(--master)',marginBottom:8}}>Total semaine (achat HT) : {T.achat.toFixed(2)} €</h3>
 
               {!pdfGenerated ? (
                 <>
                   <button className="btn-primary btn-block btn-lg" disabled={busy} onClick={handleSendToManager}>
-                    {busy ? 'Génération…' : '📧 1. Générer PDF et ouvrir mail'}
+                    {busy ? 'Génération…' : '📧 Envoyer le rapport de la semaine (rr@ + hg@)'}
                   </button>
                   <div style={{fontSize:11,color:'var(--ink-soft)',marginTop:8,textAlign:'center'}}>
-                    Le PDF est téléchargé, ton client mail s'ouvre avec destinataire et message pré-remplis.<br/>
-                    Il te restera à joindre le PDF dans le mail et cliquer "Envoyer".
+                    Réservé au Master. Le mail part tout de suite avec le PDF, et les pertes de la semaine sont archivées.
                   </div>
                 </>
               ) : (
@@ -37500,6 +37544,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             updatedAt: new Date().toISOString(),
           };
           await storage.setDoc('losses', id, data);
+          // V12.46 — le lot suivi avec cette DLC est sorti : on le ferme (ou on enlève la quantité) pour qu'il ne revienne pas dans « À retirer »
+          if (!editing && dlc && !usingWeight) { try { await kbDlcCloseByLoss(id, data, session.name); } catch (e) { console.warn('lot suivi', e); } }
           showToast(editing ? '✓ Mise à jour' : '✓ Perte enregistrée');
           onClose();
         } catch (err) { showToast('Erreur : ' + err.message); }
@@ -45296,7 +45342,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (dlcDaysLeft(i.dlc, nd2) >= need) return null;                 // encore vendable après le prochain contrôle
       const now = today === todayKey() ? new Date() : new Date(today + 'T05:00:00');
       const nav = kbFirstNavetteBeforeDLC(i.dlc, now);
-      if (!nav) return null;                                            // plus de navette de toute façon : on laisse vendre
+      // V12.46 — l'équipe a dit « navette partie » et il n'y en a plus avant la DLC : ce qui dépasse les commandes est une perte → partage
+      if (!nav) return _kbNavGo && _kbNavGo.gone && _kbNavGo.day === today ? { nextCheck: nc, navette: null } : null;
       if (_kbDlcRules.robTot) {
         if (nav.date >= nc) return null;                                // la 1re navette part après le prochain contrôle : on retirera à ce moment-là
         return { nextCheck: nc, navette: nav };
@@ -45504,6 +45551,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         // V12.44 — veille de fermeture : navette ROB confirmée par l'équipe (oui / non) ; pas de question si aucune navette prévue ou déjà partie
         const navAns = items.find(i => i.id === '_nav_' + today) || null;
         _kbNavNo = navAns && navAns.ok === false ? today : '';
+        _kbNavGo = kbNavGoFrom(items.find(i => i.id === '_navgo_' + today), today); // V12.46
         const navEve = kbAllClosed(addDays(today, 1));
         const navNext = navEve ? (_kbNavNo ? NAVETTE_ROB.filter(n => n.dow === new Date().getDay()) : kbNavsOn(new Date())).find(n => new Date().setHours(n.hour, n.min || 0, 0, 0) > Date.now()) : null;
         const nav = navEve ? { ask: !!navNext && !navAns, ans: navAns, label: navNext ? navNext.label : '' } : null;
@@ -45743,6 +45791,57 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     }
 
     // ---- Récap mail « DLC traitées » (style Rungis : gros, lisible) ----
+    // ════════════════════════════════════════════════════════════════
+    // V12.46 — BILAN DE LA SEMAINE à la fin du mail DLC : ce qui est sorti par la liste / à la main, et POURQUOI ce n'était pas dans « À retirer »
+    // ════════════════════════════════════════════════════════════════
+    // Raison pour un produit sorti à la main (calcul pur, testable). notes = inventory_dlc · counts = [{day, produit, producteur, qty}] · lots = dlc_watch
+    function kbDlcWhyMissing(x, { notes, counts, lots }) {
+      const at = String(x.createdAt || ''), day = kbLocalDay(at) || x.day || '';
+      const mine = (l) => kbDlcSameProd({ produit: l.produit, producteur: l.producteur }, { produit: x.produit, producteur: x.producteur });
+      const N = (notes || []).filter(n => n && n.dlc && n.invDate <= day && mine(n)).sort((a, b) => String(b.invDate).localeCompare(String(a.invDate)));
+      const same = N.find(n => n.dlc === x.dlc);
+      const q = Number(x.quantity) || 0;
+      if (same) return Number(same.qty) >= q
+        ? { k: 'appli', t: `DLC bien notée à l'inventaire du ${formatDateShort(same.invDate)} (×${same.qty}), mais pas sortie par la liste : à vérifier dans l'appli` }
+        : { k: 'equipe', t: `seulement ×${same.qty} noté${Number(same.qty) > 1 ? 's' : ''} avec cette DLC à l'inventaire du ${formatDateShort(same.invDate)} : le reste n'a sûrement pas été vu` };
+      const rad = (lots || []).find(w => w.radar && w.dlc === x.dlc && mine(w));
+      if (rad) return { k: 'appli', t: `DLC notée dans Radar DLC le ${formatDateShort(kbDlcBase(rad).from)}, mais pas sortie par la liste : à vérifier dans l'appli` };
+      const C = (counts || []).filter(c => c.day <= day && mine(c)).sort((a, b) => b.day.localeCompare(a.day))[0];
+      if (N[0]) return { k: 'equipe', t: `à l'inventaire du ${formatDateShort(N[0].invDate)}, une autre DLC a été notée (${formatDateShort(N[0].dlc)}) : celle-ci n'a sûrement pas été vue` };
+      if (!C) return { k: 'pasvu', t: "pas compté à l'inventaire : pas vu, ou arrivé après" };
+      const lim = kbInvDlcLimit(C.day);
+      if (x.dlc > lim) return { k: 'loin', t: `compté le ${formatDateShort(C.day)}, mais DLC trop loin ce jour-là (on demandait jusqu'au ${formatDateShort(lim)})` };
+      return { k: 'equipe', t: `compté le ${formatDateShort(C.day)} (×${C.qty}) sans noter la DLC : sûrement pas vue par l'équipe` };
+    }
+    async function kbDlcWeekBilan(day) {
+      const mon = addDays(day, -((new Date(day + 'T12:00:00').getDay() + 6) % 7)), from = new Date(mon + 'T00:00:00').toISOString();
+      const get = (c) => storage.getAll(c).then(a => a || []).catch(() => []);
+      const [cur, arch, lots, notes] = await Promise.all([get('losses'), get('losses_archive'), get('dlc_watch'), get('inventory_dlc')]);
+      const ids = new Set(), all = [];
+      const put = (l) => { if (l && l.id && !ids.has(l.id) && String(l.createdAt || '') >= from) { ids.add(l.id); all.push(l); } };
+      cur.forEach(put); arch.filter(a => a && String(a.sentAt || '') >= from).forEach(a => { try { JSON.parse(a.losses || '[]').forEach(put); } catch (_) {} });
+      const vus = lots.filter(w => w && w.horsInv && !w.radar && w.status && !['watch', 'pertes', 'ecoule'].includes(w.status) && w.retirerDay >= mon && w.retirerDay <= day);
+      const vuLoss = new Set(vus.map(w => w.lossId));
+      const liste = all.filter(l => l.fromDlc && !vuLoss.has(l.id) && l.day <= day);
+      const main = all.filter(l => /^loss_/.test(l.id) && !l.fromDlc && !l.flLot && !l.usingWeight && kbDlcValid(l.dlc)).concat(vus.map(w => ({ id: w.id, produit: w.produit, producteur: w.producteur, dlc: w.dlc, quantity: w.qtyRetired, createdAt: w.createdAt })));
+      if (!liste.length && !main.length) return null;
+      const n0 = notes.filter(n => n.invDate >= mon && n.invDate <= day);
+      let counts = [];
+      if (main.length) {
+        const days = [...new Set((await get('inventory_closed')).map(c => c && c.invDate).filter(d => kbDlcValid(d) && d >= mon && d <= day))];
+        for (const d of days) for (const m of ['matin', 'soir']) counts = counts.concat((await get(`inventory_${d}_${m}`)).filter(c => Number(c.qty) > 0).map(c => ({ day: d, produit: c.produit, producteur: c.producteur, qty: Number(c.qty) })));
+      }
+      const sum = (a) => Math.round(a.reduce((s, l) => s + (Number(l.quantity) || 0), 0) * 10) / 10;
+      return { mon, day, listeN: liste.length, listeQ: sum(liste), mainN: main.length, mainQ: sum(main), rows: main.map(x => ({ p: x.produit, f: x.producteur, q: Number(x.quantity) || 0, dlc: x.dlc, ...kbDlcWhyMissing(x, { notes: n0, counts, lots }) })) };
+    }
+    function kbDlcBilanHtml(b) {
+      if (!b) return '';
+      const G = [['appli', "⚙️ À vérifier dans l'appli : la DLC était notée", '#c62828'], ['equipe', "👀 Pas vus ou mal notés à l'inventaire", '#b45309'], ['pasvu', "📦 Pas comptés à l'inventaire", '#6e4a9c'], ['loin', "📅 DLC trop loin le jour de l'inventaire", '#1565c0']];
+      const sec = G.map(([k, t, c]) => { const r = b.rows.filter(x => x.k === k); return !r.length ? '' : `<div style="margin-top:14px;border-left:6px solid ${c};padding:4px 12px"><div style="font-size:17px;font-weight:900;color:${c}">${t} (${r.length})</div>${r.map(x => `<div style="font-size:14px;padding:6px 0;border-bottom:1px solid #eee"><b>${kbEsc(kbProdName(x.p))}</b> ×${x.q} · DLC ${kbEsc(kbDlcFmt(x.dlc, b.day))}<div style="color:#555">${kbEsc(x.t)}</div></div>`).join('')}</div>`; }).join('');
+      return `<div style="margin-top:28px;border-top:3px solid #ddd;padding-top:14px"><div style="font-size:21px;font-weight:900">📊 Bilan de la semaine (${formatDateShort(b.mon)} au ${formatDateShort(b.day)})</div>`
+        + `<div style="font-size:16px;margin-top:6px">Sortis par la liste « À retirer » : <b>${b.listeN}</b> (×${b.listeQ})<br>Ajoutés à la main, pas dans la liste : <b>${b.mainN}</b> (×${b.mainQ})</div>`
+        + (b.mainN ? sec : '<div style="font-size:16px;font-weight:700;color:#2e7d32;margin-top:8px">✅ Rien n\'a été oublié cette semaine.</div>') + '</div>';
+    }
     function kbDlcRecapHtml(day, done, m, manual) {
       manual = manual || [];
       const rob = done.filter(i => i.status === 'rob'), part = done.filter(i => i.status === 'perte'), vide = done.filter(i => i.status === 'ecoule');
@@ -45775,14 +45874,28 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     // V12.41 — pertes SAISIES À LA MAIN (page Pertes : formulaire + lot FL Montreuil) rattachées au jour `day`.
     //   Exclut tout ce qui vient d'un autre circuit (DLC à retirer, retours PDP, paniers non récupérés…) : id « loss_… » sans fromDlc.
     //   Une seule requête filtrée sur `day` (pas de lecture de toute la collection).
+    // V12.46 — par date de SAISIE : tout ce qui a été saisi depuis le dernier mail d'un jour d'avant (samedi et fin de journée compris),
+    //   dans losses OU déjà archivé par le rapport hebdo. Jour passé : jusqu'à l'heure de son propre mail (la suite est dans le mail suivant).
     async function kbDlcManualLosses(day) {
-      let arr = [];
       try {
-        if (firebaseConfigured) { const snap = await fb.getDocs(fb.query(fb.collection(fb.db, 'losses'), fb.where('day', '==', day))); arr = snap.docs.map(d => ({ id: d.id, ...d.data() })); }
-        else arr = ((await storage.getAll('losses')) || []).filter(x => x.day === day);
-      } catch (_) { arr = []; }
-      return arr.filter(x => /^loss_/.test(String(x.id || '')) && !x.fromDlc)
-        .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+        const watch = (await storage.getAll('dlc_watch')) || [];
+        const mails = watch.filter(x => /^_morning_/.test(String(x.id || '')) && x.dayMailAt);
+        const prev = mails.filter(x => x.day < day).map(x => x.dayMailAt).sort().pop();
+        const floor = new Date(addDays(day, -7) + 'T00:00:00').toISOString();
+        const from = prev && prev > floor ? prev : new Date(day + 'T00:00:00').toISOString();
+        const own = mails.find(x => x.day === day);
+        const to = day >= todayKey() ? '9999' : (own && own.dayMailAt) || new Date(addDays(day, 1) + 'T00:00:00').toISOString();
+        let arr = [];
+        if (firebaseConfigured) { const snap = await fb.getDocs(fb.query(fb.collection(fb.db, 'losses'), fb.where('createdAt', '>', from))); arr = snap.docs.map(d => ({ id: d.id, ...d.data() })); }
+        else arr = (await storage.getAll('losses')) || [];
+        let arch = [];
+        if (firebaseConfigured) { try { const snap = await fb.getDocs(fb.query(fb.collection(fb.db, 'losses_archive'), fb.where('sentAt', '>', from))); arch = snap.docs.map(d => d.data()); } catch (e) { console.warn('losses_archive', e); } }
+        else arch = ((await storage.getAll('losses_archive')) || []).filter(x => x.sentAt > from);
+        const ids = new Set(arr.map(x => x.id));
+        arch.forEach(x => { try { JSON.parse(x.losses || '[]').forEach(l => { if (l && l.id && !ids.has(l.id)) { ids.add(l.id); arr.push(l); } }); } catch (_) {} });
+        return arr.filter(x => /^loss_/.test(String(x.id || '')) && !x.fromDlc && String(x.createdAt || '') > from && String(x.createdAt || '') <= to)
+          .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      } catch (e) { console.warn('pertes à la main', e); return []; }
     }
     const kbManQty = (x) => x.usingWeight ? `${Math.round((Number(x.weight) || 0) * 1000) / 1000} kg` : `×${Number(x.quantity) || 0}`;
     const kbManPcs = (x) => x.usingWeight ? 0 : (Number(x.quantity) || 0);
@@ -45817,9 +45930,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const jeteKg = Math.round(manual.filter(x => x.destination === 'jete' && x.usingWeight).reduce((a, x) => a + (Number(x.weight) || 0), 0) * 1000) / 1000;
       // V11.14 — Sheet « DLC retirées » (1 onglet / jour, ordre de la feuille de stock) → lien en gros dans le mail
       const sh = await kbDlcSheetWrite(day, done, by, manual);
+      // V12.46 — bilan de la semaine (jamais bloquant)
+      let bilan = null; try { bilan = await Promise.race([kbDlcWeekBilan(day), new Promise(res => setTimeout(() => res(null), 20000))]); } catch (e) { console.warn('bilan DLC', e); }
       m = { ...(m || {}), sheetUrl: sh.url || '', sheetErr: sh.ok ? '' : sh.error, sheetUnmatched: (sh.unmatched || []).length };
       let r;
-      try { r = await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: KB_DLC_RECAP_TO, subject: `${m && m.maj ? '🔁 MIS À JOUR (remplace le mail de ' + m.maj + ') · ' : ''}📅 DLC du jour à reporter ${formatDateShort(day)} · ROB ×${rob} · partage ×${part}${nJete ? ` · jeté${jete ? ' ×' + jete : ''}${jeteKg ? ' ' + jeteKg + ' kg' : ''}` : ''}${manual.length ? ` · ✍️ ${manual.length} saisie(s) à la main` : ''}`, body: kbDlcRecapText(day, done, manual) + (sh.url ? `\n\nFeuille DLC retirées (à coller dans PURGE) : ${sh.url}` : ''), htmlBody: kbDlcRecapHtml(day, done, m, manual) }); }
+      try { r = await stockPost({ secret: FRESHDESK_SECRET, action: 'send_mail', to: KB_DLC_RECAP_TO, subject: `${m && m.maj ? '🔁 MIS À JOUR (remplace le mail de ' + m.maj + ') · ' : ''}📅 DLC du jour à reporter ${formatDateShort(day)} · ROB ×${rob} · partage ×${part}${nJete ? ` · jeté${jete ? ' ×' + jete : ''}${jeteKg ? ' ' + jeteKg + ' kg' : ''}` : ''}${manual.length ? ` · ✍️ ${manual.length} saisie(s) à la main` : ''}`, body: kbDlcRecapText(day, done, manual) + (sh.url ? `\n\nFeuille DLC retirées (à coller dans PURGE) : ${sh.url}` : ''), htmlBody: kbDlcRecapHtml(day, done, m, manual) + kbDlcBilanHtml(bilan) }); }
       catch (e) { r = { ok: false, error: e.message }; }
       const ok = !!(r && r.ok);
       try { await storage.setDoc('dlc_watch', kbMorningId(day), { id: kbMorningId(day), day, sheetUrl: sh.url || '', mailSentAt: ok ? new Date().toISOString() : '', mailErr: ok ? '' : String((r && r.error) || 'inconnue'), mailBy: by || '' }); } catch (_) {}
@@ -46254,65 +46369,103 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     // ---- V10.66 — Produit vu en rayon mais pas à l'inventaire ----
     // Crée une ligne dlc_watch (status watch, horsInv) : si la DLC tombe avant prochaine distrib + 3 → apparaît
     // tout de suite dans « À retirer » avec la quantité saisie ; sinon elle est suivie et y passera au bon moment.
-    function DlcAddSeenForm({ products, session, board, onClose }) {
-      const showToast = React.useContext(ToastContext);
-      const [productKey, setProductKey] = React.useState('');
-      const [dlc, setDlc] = React.useState('');
-      const [qty, setQty] = React.useState(1);
-      const [busy, setBusy] = React.useState(false);
-      const today = board.today;
-      const dlcOk = kbDlcValid(dlc);
-      const pSel = (products || []).find(x => `${x.producteur}|${x.produit}` === productKey); // V12.45 — message = même règle fournisseur que la liste
-      const willRemove = dlcOk && kbDlcToRemove({ dlc, producteur: pSel ? pSel.producteur : '', produit: pSel ? pSel.produit : productKey.replace(/^FREE:/, ''), productId: (pSel && (pSel.id || pSel.productId)) || '' }, today);
-      const valider = async () => {
-        if (!productKey) { showToast('Choisis le produit'); return; }
-        if (!dlcOk) { showToast('Indique la DLC'); return; }
-        const q = Math.round(Number(qty) || 0);
-        if (q <= 0) { showToast('Indique la quantité vue en rayon'); return; }
-        let produit = productKey, producteur = '', productId = '';
-        if (productKey.startsWith('FREE:')) produit = productKey.slice(5);
-        else {
-          const [pr, pn] = productKey.split('|'); producteur = pr || ''; produit = pn || productKey;
-          const p = (products || []).find(x => `${x.producteur}|${x.produit}` === productKey);
-          productId = (p && (p.id || p.productId)) || '';
-        }
-        setBusy(true);
-        try {
-          const id = `dlcw_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          const now = new Date().toISOString();
-          await storage.setDoc('dlc_watch', id, {
-            id, produit, producteur, productId, dlc, qty: q, qtyInit: q, invDay: today, horsInv: true,
-            status: 'watch', createdBy: session.name, createdAt: now, lastCheckAt: now, lastCheckBy: session.name,
-          });
-          showToast(willRemove ? `🧹 ${kbProdName(produit)} ajouté dans « À retirer »` : `📅 ${kbProdName(produit)} suivi → passera dans « À retirer » au bon moment`);
-          onClose();
-        } catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
-      };
-      const lbl = { fontSize: 16, fontWeight: 700, display: 'block', marginBottom: 6 };
+    // ════════════════════════════════════════════════════════════════
+    // V12.46 — FENÊTRES « NAVETTE PARTIE ? » ET CONSIGNE (à valider, pas de fermeture en touchant à côté)
+    // ════════════════════════════════════════════════════════════════
+    function KbPop({ color, bg, icon, title, children }) {
       return (
-        <div style={{ border: '3px solid #1565c0', borderRadius: 16, padding: 14, background: 'var(--bg-card)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+        <div role="dialog" aria-modal="true" style={{ position: 'fixed', inset: 0, zIndex: 9000, background: 'rgba(0,0,0,.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 14 }}>
+          <div style={{ width: '100%', maxWidth: 480, maxHeight: '94vh', overflowY: 'auto', background: bg, border: '6px solid ' + color, borderRadius: 22, padding: '22px 18px', textAlign: 'center', color: '#1b1b1b' }}>
+            <div style={{ fontSize: 60, lineHeight: 1 }}>{icon}</div>
+            <div style={{ fontSize: 30, fontWeight: 900, color, lineHeight: 1.15, margin: '10px 0' }}>{title}</div>
+            {children}
+          </div>
+        </div>);
+    }
+    const kbPopBtn = (bg) => ({ width: '100%', minHeight: 72, marginTop: 12, padding: '10px 12px', fontSize: 23, fontWeight: 900, borderRadius: 16, border: 'none', background: bg, color: '#fff', cursor: 'pointer' });
+    function KbNavGoAsk({ session, onDone }) {
+      const showToast = React.useContext(ToastContext);
+      const [busy, setBusy] = React.useState(false);
+      const n = kbNavsBase(new Date())[0];
+      const set = async (state) => { setBusy(true); try { await kbNavGoSet(state, session && session.name); onDone && onDone(); } catch (e) { showToast('Erreur : ' + e.message); setBusy(false); } };
+      return (
+        <KbPop color="#6e4a9c" bg="#f7f2fd" icon="🚚" title="La navette Robespierre est déjà partie ?">
+          <div style={{ fontSize: 18, fontWeight: 600 }}>{n ? `Prévue ${n.label}, mais elle peut être en retard. ` : ''}Regarde ou demande avant de répondre.</div>
+          <button disabled={busy} style={kbPopBtn('#2e7d32')} onClick={() => set('pas_partie')}>NON, elle est encore là</button>
+          <button disabled={busy} style={kbPopBtn('#c62828')} onClick={() => set('partie')}>OUI, elle est partie</button>
+        </KbPop>);
+    }
+    // Page « À retirer » : heure prévue passée + au moins un lot dont la consigne dépend de la réponse
+    function KbNavGoGate({ session, board }) {
+      const [, tick] = React.useState(0);
+      React.useEffect(() => { const t = setInterval(() => tick(x => x + 1), 60000); return () => clearInterval(t); }, []);
+      if ((board.nav && board.nav.ask) || !kbNavPassed()) return null;
+      const lot = (board.real || []).find(i => (!i.status || i.status === 'watch') && i.dlc >= board.today && !(board.auto || []).some(x => x.id === i.id) && kbNavAskFor(i));
+      return lot ? <KbNavGoAsk session={session} onDone={() => tick(x => x + 1)} /> : null;
+    }
+    // Consigne après une saisie : question navette si elle change la réponse, puis UNE chose à faire
+    function KbDlcConsigne({ lot, session, board, goRetirer, onClose }) {
+      const [, tick] = React.useState(0);
+      if (kbNavAskFor(lot)) return <KbNavGoAsk session={session} onDone={() => tick(x => x + 1)} />;
+      const nom = <div style={{ fontSize: 22, fontWeight: 800, margin: '6px 0' }}>{kbProdName(lot.produit)}<br /><span style={{ fontSize: 19 }}>×{Math.round(Number(kbDlcBase(lot).qty) || 0)} · DLC {formatDateShort(lot.dlc)}</span></div>;
+      if (!kbDlcToRemove(lot, board.today)) return (
+        <KbPop color="#2e7d32" bg="#eef8ee" icon="✅" title="Laisse-le en rayon">
+          {nom}
+          <div style={{ fontSize: 18, fontWeight: 600 }}>On peut encore le vendre. L'appli te dira quand le retirer.<br /><b>Ne le note pas une deuxième fois.</b></div>
+          <button style={kbPopBtn('#2e7d32')} onClick={onClose}>J'ai compris</button>
+        </KbPop>);
+      const v = kbRouteRetrait(lot.dlc, new Date()), rob = v.dest === 'pribon';
+      return (
+        <KbPop color={rob ? '#6e4a9c' : '#c62828'} bg={rob ? '#f7f2fd' : '#fdf0ef'} icon={rob ? '🚚' : '🤝'} title={rob ? 'À retirer → Robespierre' : 'À retirer → partage équipe'}>
+          {nom}
+          <div style={{ fontSize: 18, fontWeight: 600 }}>{rob ? `Navette ${v.navette.label} (${kbCmDate(v.navette.date)}).` : "Plus de navette avant la DLC : c'est une perte."}<br />Il est dans la liste « À retirer » : elle te dit combien en prendre.</div>
+          <button style={kbPopBtn('#ef6c00')} onClick={() => { onClose(); goRetirer && goRetirer(); }}>🧹 J'y vais</button>
+        </KbPop>);
+    }
+    // « Produit pas vu à l'inventaire » : même formulaire que le Radar DLC
+    function DlcAddSeenForm({ products, session, board, onClose }) {
+      return (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <div style={{ fontSize: 21, fontWeight: 700, color: '#0d47a1' }}>➕ Pas vu à l'inventaire</div>
             <button className="btn-ghost" style={{ fontSize: 15 }} onClick={onClose}>Fermer</button>
           </div>
-          <label style={lbl}>1 · Produit</label>
-          <ProductPicker products={products} value={productKey} onChange={setProductKey} allowFreetext={true} />
-          <label style={{ ...lbl, marginTop: 12 }}>2 · DLC</label>
-          <input type="date" value={dlc} onChange={e => setDlc(e.target.value)} style={{ fontSize: 22, padding: '10px', width: '100%', boxSizing: 'border-box' }} />
-          <label style={{ ...lbl, marginTop: 12 }}>3 · Quantité vue en rayon</label>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 14 }}>
-            <button onClick={() => setQty(v => Math.max(1, (Number(v) || 1) - 1))} style={{ width: 68, height: 68, fontSize: 38, fontWeight: 700, borderRadius: 16, border: '2px solid var(--line)', background: 'var(--bg-card)' }}>−</button>
-            <input type="number" inputMode="numeric" min="1" value={qty} onChange={e => setQty(e.target.value)} style={{ width: 100, fontSize: 40, fontWeight: 700, textAlign: 'center', padding: 6 }} />
-            <button onClick={() => setQty(v => (Number(v) || 0) + 1)} style={{ width: 68, height: 68, fontSize: 38, fontWeight: 700, borderRadius: 16, border: 'none', background: '#1565c0', color: '#fff' }}>+</button>
+          <KbRadarForm vu products={products} session={session} board={board} onSaved={onClose} />
+        </div>);
+    }
+    // Pertes › + Ajouter
+    function KbLossChoix({ onDlc, onAutre, onFl, onClose }) {
+      return (
+        <KbPop color="#b45309" bg="#fffaf2" icon="❓" title="C'est quoi ?">
+          <button style={kbPopBtn('#ef6c00')} onClick={onDlc}>📅 DLC courte ou produit retrouvé</button>
+          <button style={kbPopBtn('#c62828')} onClick={onAutre}>💥 Abîmé, cassé, autre</button>
+          <button style={kbPopBtn('#1565c0')} onClick={onFl}>🥬 Fruits &amp; légumes</button>
+          <button className="btn-ghost" style={{ marginTop: 14, fontSize: 17 }} onClick={onClose}>Annuler</button>
+        </KbPop>);
+    }
+    function KbLossDlc({ products, session, setTab, onClose }) {
+      const board = useDlcBoard();
+      return (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <div style={{ fontSize: 21, fontWeight: 700, color: '#b45309' }}>📅 DLC courte ou retrouvé</div>
+            <button className="btn-ghost" style={{ fontSize: 15 }} onClick={onClose}>Fermer</button>
           </div>
-          {dlcOk && (
-            <div style={{ marginTop: 12, borderRadius: 12, padding: '10px 12px', fontSize: 16, fontWeight: 700, background: willRemove ? '#fdecea' : '#e8f5e9', border: '2px solid ' + (willRemove ? '#c62828' : '#2e7d32'), color: willRemove ? '#b71c1c' : '#1b5e20' }}>
-              {willRemove ? `🧹 Invendable à la distrib du ${formatDateShort(board.nextDistrib)} → va dans « À retirer »` : `✅ DLC OK pour la distrib du ${formatDateShort(board.nextDistrib)} → suivi, passera dans « À retirer » le moment venu`}
-            </div>
-          )}
-          <button disabled={busy} onClick={valider} style={{ width: '100%', marginTop: 12, minHeight: 62, fontSize: 20, fontWeight: 700, borderRadius: 14, border: 'none', background: '#1565c0', color: '#fff' }}>{busy ? 'Enregistrement…' : '✅ Ajouter'}</button>
-        </div>
-      );
+          <KbRadarForm vu products={products} session={session} board={board} goRetirer={() => setTab && setTab('dlcwatch')} onSaved={onClose} />
+        </div>);
+    }
+    // Une perte saisie à la main (produit + DLC) sort du lot suivi : quantité enlevée, lot fermé à 0
+    async function kbDlcCloseByLoss(lossId, loss, by) {
+      let q = Math.round(Number(loss.quantity) || 0);
+      const lots = ((await storage.getAll('dlc_watch')) || []).filter(w => w && !/^(_|pdpret_)/.test(String(w.id || '')) && (!w.status || w.status === 'watch') && w.dlc === loss.dlc && kbDlcSameProd(w, { produit: loss.produit, producteur: loss.producteur }))
+        .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      for (const w of lots) {
+        if (q <= 0) break;
+        const have = Math.max(0, Math.round(Number(kbDlcBase(w).qty) || 0)), take = Math.min(have, q); q -= take;
+        const trace = [...(w.lossOut || []), { id: lossId, qty: take, by: by || '', at: new Date().toISOString() }].slice(-20);
+        if (take >= have) await storage.setDoc('dlc_watch', w.id, { status: 'pertes', outcome: 'pertes', resolvedAt: new Date().toISOString(), resolvedBy: by || '', lossOut: trace });
+        else await storage.setDoc('dlc_watch', w.id, { qty: have - take, qtyInit: have - take, lossOut: trace });
+      }
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -46333,7 +46486,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       }
       return null;
     }
-    function KbRadarForm({ products, session, board, onSaved }) {
+    // V12.46 — vu = produit vu en rayon maintenant (« Pas vu à l'inventaire », Pertes) : pas de question sur l'inventaire
+    function KbRadarForm({ products, session, board, onSaved, vu, goRetirer }) {
       const showToast = React.useContext(ToastContext);
       const [productKey, setProductKey] = React.useState('');
       const [dlc, setDlc] = React.useState('');
@@ -46341,6 +46495,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [last, setLast] = React.useState(undefined); // undefined = recherche en cours · null = pas compté
       const [la, setLa] = React.useState(false);         // « déjà là » choisi
       const [busy, setBusy] = React.useState(false);
+      const [pop, setPop] = React.useState(null); // V12.46 — { lot } : question navette puis consigne
       const P = React.useMemo(() => {
         if (!productKey) return null;
         if (productKey.startsWith('FREE:')) return { produit: productKey.slice(5), producteur: '', productId: '' };
@@ -46349,6 +46504,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         return { producteur: (p && p.producteur) || pr || '', produit: (p && p.produit) || pn || '', productId: String((p && (p.id || p.productId)) || '') };
       }, [productKey, products]);
       React.useEffect(() => { let stop = false; setLast(undefined); setLa(false); if (!P) return;
+        if (vu) { setLast(null); return; }
         kbLastCount(P.productId).then(x => { if (!stop) setLast(x); }).catch(() => { if (!stop) setLast(null); });
         return () => { stop = true; }; }, [P]);
       React.useEffect(() => { setLa(false); }, [dlc]);
@@ -46363,9 +46519,9 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         setBusy(true);
         try {
           const now = new Date().toISOString(), id = `dlcw_radar_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-          await storage.setDoc('dlc_watch', id, { id, ...P, dlc, qty: n, qtyInit: n, invDay: dejaLa ? last.day : board.today, horsInv: true, radar: true, qtyRecue: q, dejaLa: !!dejaLa,
+          await storage.setDoc('dlc_watch', id, { id, ...P, dlc, qty: n, qtyInit: n, invDay: dejaLa ? last.day : board.today, horsInv: true, ...(vu ? {} : { radar: true, qtyRecue: q, dejaLa: !!dejaLa }),
             status: 'watch', createdBy: session.name, createdAt: now, lastCheckAt: now, lastCheckBy: session.name });
-          fin(`📡 ${kbProdName(P.produit)} ×${n} suivi, DLC ${formatDateShort(dlc)}`);
+          setPop({ lot: { id, ...P, dlc, qty: n } });
         } catch (e) { showToast('Erreur : ' + e.message); setBusy(false); }
       };
       const enPlus = async () => {
@@ -46373,7 +46529,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         try {
           const cur = (await storage.getDoc('dlc_watch', same.id)) || same, n = (Number(kbDlcBase(cur).qty) || 0) + q;
           await storage.setDoc('dlc_watch', same.id, { qty: n, qtyInit: n, radarAdds: [...(cur.radarAdds || []), { at: new Date().toISOString(), by: session.name, qty: q }].slice(-20) });
-          fin(`📡 ${kbProdName(P.produit)} : +${q}, ${n} suivis au ${formatDateShort(dlc)}`);
+          setPop({ lot: { id: same.id, ...P, dlc, qty: n } });
         } catch (e) { showToast('Erreur : ' + e.message); setBusy(false); }
       };
       const lbl = { fontSize: 17, fontWeight: 700, display: 'block', margin: '14px 0 6px' };
@@ -46384,6 +46540,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const nLa = last ? Math.min(q, last.qty) : 0;
       return (
         <div style={{ border: '3px solid #f0b429', borderRadius: 16, padding: 14, background: 'var(--bg-card)' }}>
+          {pop && <KbDlcConsigne lot={pop.lot} session={session} board={board} goRetirer={goRetirer} onClose={() => { setPop(null); onSaved(); }} />}
           <label style={{ ...lbl, marginTop: 0 }}>1 · Produit</label>
           <ProductPicker products={products} value={productKey} onChange={setProductKey} allowFreetext={true} />
           {P && <>
@@ -46398,8 +46555,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           </>}
           {ok && (same ? (
             <div style={box('#0d47a1', '#e3f2fd')}>
-              Déjà signalé {jour(kbDlcBase(same).from)}{same.createdBy ? ` par ${same.createdBy}` : ''} : ×{kbDlcBase(same).qty} au {formatDateShort(dlc)}.
-              <div style={row}><B bg="#546e7a" onClick={() => fin('👍 Déjà suivi, rien à ajouter')}>Ce sont les mêmes</B><B bg="#1565c0" onClick={enPlus}>{q} de plus arrivent</B></div>
+              Déjà signalé {jour(kbDlcBase(same).from)}{same.createdAt && kbLocalDay(same.createdAt) === board.today ? ` à ${kbHhmm(same.createdAt)}` : ''}{same.createdBy ? ` par ${same.createdBy}` : ''} : ×{kbDlcBase(same).qty} au {formatDateShort(dlc)}.
+              <div style={row}><B bg="#546e7a" onClick={() => vu ? setPop({ lot: same }) : fin('👍 Déjà suivi, rien à ajouter')}>Ce sont les mêmes</B><B bg="#1565c0" onClick={enPlus}>{vu ? `${q} de plus` : `${q} de plus arrivent`}</B></div>
             </div>
           ) : last === undefined ? <div style={box('#546e7a', 'var(--bg-muted)')}>Recherche du dernier inventaire…</div>
           : last && !la ? (
@@ -46418,7 +46575,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <button className="btn-ghost" style={{ fontSize: 16 }} onClick={() => setLa(false)}>Retour</button>
               </div>
             </div>
-          ) : <div style={row}><B bg="#2e7d32" onClick={() => ajouter(q, false)}>Ajouter au suivi ×{q}</B></div>)}
+          ) : <div style={row}><B bg="#2e7d32" onClick={() => ajouter(q, false)}>{vu ? `✅ Valider ×${q}` : `Ajouter au suivi ×${q}`}</B></div>)}
         </div>
       );
     }
@@ -46436,7 +46593,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           <KbBackToHub setTab={setTab} />
           <h1 style={{ margin: 0 }}>📡 Radar DLC</h1>
           <div style={{ fontSize: 16, color: 'var(--ink-soft)' }}>Note la DLC d'une réception, ou une DLC courte vue en rayon. Le produit passera dans « À retirer » au bon moment. Le stock n'est pas modifié.</div>
-          <KbRadarForm key={n} products={products} session={session} board={board} onSaved={() => setN(x => x + 1)} />
+          <KbRadarForm key={n} products={products} session={session} board={board} goRetirer={() => setTab('dlcwatch')} onSaved={() => setN(x => x + 1)} />
           <div className="card">
             <h3 style={{ marginBottom: 6 }}>Suivis en ce moment ({lots.length})</h3>
             {!lots.length && <div style={{ color: 'var(--ink-mute)' }}>Aucune DLC suivie.</div>}
@@ -46502,6 +46659,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
 
       const finishIfDone = async (remaining) => {
         if (remaining > 0) return;
+        // V12.46 — l'heure de la navette est passée pendant le tri : la liste a pu se vider toute seule → on demande avant de conclure (cas du 24/12)
+        if ((board.real || []).some(w => w.id !== (sheet && sheet.i && sheet.i.id) && (!w.status || w.status === 'watch') && w.dlc >= today && !(board.auto || []).some(x => x.id === w.id) && !board.list.some(x => x.id === w.id) && kbNavAskFor(w))) return;
         kbCelebrate({ title: 'Tout a été traité 🎉', sub: 'DLC du jour bouclées · merci !' });
         const m = board.morning || {};
         try { await storage.setDoc('dlc_watch', kbMorningId(today), { id: kbMorningId(today), day: today, doneAt: new Date().toISOString(), doneBy: session.name }); } catch (_) {}
@@ -46591,6 +46750,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           <DlcMorningBanner board={board} />
           <DlcCorrectionPanel session={session} board={board} />
           {board.ready && board.ordersLoaded && <DlcNavAsk session={session} board={board} />}
+          {board.ready && !showForm && <KbNavGoGate session={session} board={board} />}
           {board.ready && board.ordersLoaded && board.total > 0 && <div style={{ fontSize: 14, color: '#1565c0', fontWeight: 600 }}>🛒 {board.ordersCount} commandes du {formatDateShort(board.nextDistrib)} chargées · déjà déduites des quantités</div>}
           {!showForm && <button onClick={() => setShowForm(true)} style={{ minHeight: 60, fontSize: 19, fontWeight: 700, borderRadius: 14, border: '3px dashed #1565c0', background: '#e3f2fd', color: '#0d47a1', cursor: 'pointer' }}>➕ Produit pas vu à l'inventaire</button>}
           {showForm && <DlcAddSeenForm products={products} session={session} board={board} onClose={() => setShowForm(false)} />}
@@ -46625,7 +46785,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <span style={{ display: 'inline-block', marginTop: 6, background: d != null && d <= 0 ? '#c62828' : '#b26a00', color: '#fff', borderRadius: 10, padding: '4px 12px', fontWeight: 700, fontSize: 17 }}>DLC {kbDlcFmt(i.dlc, today)} · {tag}</span>
                     <DlcRotationLine info={e} today={today} full={!!(session && (session.role === 'master' || session.isMaster))} />
                     {i.need !== kbDlcRules().minDays && <div style={{ fontSize: 14, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>📏 Règle fournisseur : DLC client ≥ J+{i.need}</div>}
-                    {i.early && <div style={{ fontSize: 15, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>⏩ Plus vendable au prochain contrôle ({formatDateShort(i.early.nextCheck)}) → part à ROB aujourd'hui ({i.early.navette.label})</div>}
+                    {i.early && <div style={{ fontSize: 15, fontWeight: 700, color: '#6e4a9c', marginTop: 4 }}>⏩ Plus vendable au prochain contrôle ({formatDateShort(i.early.nextCheck)}) {i.early.navette ? `→ part à ROB aujourd'hui (${i.early.navette.label})` : '→ navette partie : partage équipe'}</div>}
                   </div>
                   <div style={{ textAlign: 'center', minWidth: 86, background: '#c62828', color: '#fff', borderRadius: 14, padding: '6px 8px' }}>
                     <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase' }}>À retirer</div>
@@ -51046,7 +51206,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
             {tab === 'pdpreturns' && <PdpReturnsPage session={effSession} catalogue={catalogue} />}
             {tab === 'dlcwatch' && <DlcWatchPage session={effSession} products={products} orders={orders} catalogue={catalogue} />}
             {tab === 'radardlc' && <KbRadarDlcPage session={effSession} products={products} setTab={setTab} />}
-            {tab === 'losses' && <LossesPage session={effSession} catalogue={catalogue} catalogueMeta={catalogueMeta} />}
+            {tab === 'losses' && <LossesPage session={effSession} catalogue={catalogue} catalogueMeta={catalogueMeta} products={products} setTab={setTab} />}
             {tab === 'suivi' && <PrepSuiviHub setTab={setTab} />}
             {tab === 'printpain' && <PrintPainPage session={effSession} setTab={setTab} />}
             {tab === 'rungisdu' && <RungisDuPage session={effSession} setTab={setTab} />}
