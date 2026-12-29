@@ -830,7 +830,7 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.46';
+    const APP_VERSION = 'V12.47';
     // V12.46 — (24/12/2026) 🚚 « LA NAVETTE EST PARTIE ? » + UN SEUL MAIL DLC (demande Henry ; cas réel 24/12, Mamadou : produits « pas vus » notés après 12h → rien ne s'affichait)
     //   1. L'heure de la navette n'est plus prise au mot : quand la réponse change la consigne, une fenêtre demande « déjà partie ? » (dlc_watch/_navgo_<jour>).
     //      OUI = plus d'envoi aujourd'hui : prochaine navette avant la DLC, sinon partage équipe. NON = part à ROB aujourd'hui (redemandé après 45 min).
@@ -13566,7 +13566,7 @@
         const me = { productId: String(productId || ''), produit: p?.name || '', producteur: p?.producer || '' };
         let all = [], old = null, absorb = [], prevDocs = [];
         try {
-          all = (await storage.getAll('dlc_watch')) || [];
+          all = await kbDlcWatchAll(); // V12.47
           old = await storage.getDoc('inventory_dlc', kbInvDlcId(invDate, productId));
           if (old && old.dlc !== dlcDate) {
             for (const x of (old.prevDocs || [])) { if (x && x.id) { await storage.setDoc('dlc_watch', x.id, x, { replace: true }); all = all.filter(w => w.id !== x.id).concat([x]); } }
@@ -45192,6 +45192,18 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         return n + Math.max(0, (Number(kbDlcBase(w).qty) || 0) - (Number(w.qtyRetired) || 0));
       }, 0);
     }
+    // V12.47 — même calcul que kbDlcShorterQty, mais chaque lot n'est comparé qu'aux lots du MÊME produit (index id + nom).
+    //   Avant : chaque lot à retirer × tout l'historique dlc_watch, à chaque DLC notée → écran figé plusieurs secondes.
+    function kbDlcShorterIndex(lots) {
+      const byId = new Map(), byName = new Map();
+      const add = (m, k, w) => { const a = m.get(k); if (a) a.push(w); else m.set(k, [w]); };
+      (lots || []).forEach(w => { if (!w) return; if (w.productId) add(byId, String(w.productId), w); add(byName, kbDlcKeyName(w.produit, w.producteur), w); });
+      return (i) => kbDlcShorterQty(i, [...new Set([...((i.productId && byId.get(String(i.productId))) || []), ...(byName.get(kbDlcKeyName(i.produit, i.producteur)) || [])])]);
+    }
+    // V12.47 — dernier état de dlc_watch reçu EN DIRECT (écoute déjà ouverte par les popups prépa) : évite de relire
+    //   toute la collection à chaque DLC notée. Aucune écoute ouverte ou liste vide → lecture serveur comme avant.
+    let _kbDlcLive = null, _kbDlcLiveN = 0;
+    async function kbDlcWatchAll() { return _kbDlcLiveN > 0 && _kbDlcLive && _kbDlcLive.length ? _kbDlcLive : ((await storage.getAll('dlc_watch')) || []); }
     // V12.42 — VIGILANCE à la clôture de l'inventaire (calcul pur, testable).
     //   notes = inventory_dlc de cet inventaire · lots = dlc_watch · counts = {id: {qty, produit, producteur}} · sold(lot) / lost(lot) = sorties depuis le lot
     function kbDlcVigilRows({ invDate, notes, lots, counts, sold, lost }) {
@@ -45540,7 +45552,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     function useDlcBoard() {
       const rules = useKbDlcRules();
       const [items, setItems] = React.useState(null);
-      React.useEffect(() => storage.subscribe('dlc_watch', (arr) => setItems(arr || [])), []);
+      React.useEffect(() => {
+        _kbDlcLiveN++;
+        const u = storage.subscribe('dlc_watch', (arr) => { _kbDlcLive = arr || null; setItems(arr || []); });
+        return () => { u && u(); if (--_kbDlcLiveN <= 0) { _kbDlcLiveN = 0; _kbDlcLive = null; } };
+      }, []);
       const today = todayKey();
       const nextDistrib = kbNextDistribDay(today);
       const od = useDlcNextOrders(nextDistrib);
@@ -45575,9 +45591,10 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         const doneKey = {};
         real.forEach(i => { if (i.retirerDay === today && (i.status === 'rob' || i.status === 'perte')) { const k = kbDlcGroupKey(i) + '|' + i.dlc; if (!doneKey[k] || String(i.resolvedAt || '') > doneKey[k]) doneKey[k] = String(i.resolvedAt || ''); } });
         const dejaRetire = (i) => (i.retirerDay === today && !!i.lossId) || (() => { const at = doneKey[kbDlcGroupKey(i) + '|' + i.dlc]; return !!at && String(i.createdAt || '') <= at; })();
+        const shorterOf = kbDlcShorterIndex(real); // V12.47
         const cand = real.filter(i => (!i.status || i.status === 'watch') && i.dlc && kbDlcToRemove(i, today) && !dejaRetire(i))
           .map(i => { const need = kbDlcMinDays(i); const early = kbDlcValid(i.dlc) && dlcDaysLeft(i.dlc, nextDistrib) >= need ? kbDlcAnticipe(i, today, need) : null;
-            return { ...i, need, early, shorter: kbDlcShorterQty(i, real), cmd: cmdOf[i.id] || 0, days: kbDlcValid(i.dlc) ? dlcDaysLeft(i.dlc, today) : null }; })
+            return { ...i, need, early, shorter: shorterOf(i), cmd: cmdOf[i.id] || 0, days: kbDlcValid(i.dlc) ? dlcDaysLeft(i.dlc, today) : null }; })
           .sort((a, b) => String(a.dlc).localeCompare(String(b.dlc)) || String(a.produit).localeCompare(String(b.produit)));
         // V12.11 — lot qui part ENTIÈREMENT dans les commandes de la prochaine distrib : rien à faire pour le dispatcheur
         //   → n'apparaît pas ; il est clôturé tout seul (écoulé · commandes, pas de perte) par useDlcAutoCommandes.
