@@ -830,7 +830,10 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.47';
+    const APP_VERSION = 'V12.48';
+    // V12.48 — (29/12/2026) CHAUFFEUR : code redemandé (« Déposé à PDP », « Changer de personne ») refusé à tort « pas un code chauffeur » (cas Corneliu).
+    //   kbgLogin ne renvoie pas le rôle pdp : cet écran vérifie maintenant la case « Retour PDP » du registre, comme la connexion Rungis (V10.16).
+    //   + SCANNER QR : ouvert par la tuile « Scanner », il gardait les listes encore vides → « Pas dans les livraisons du moment » à chaque étiquette.
     // V12.46 — (24/12/2026) 🚚 « LA NAVETTE EST PARTIE ? » + UN SEUL MAIL DLC (demande Henry ; cas réel 24/12, Mamadou : produits « pas vus » notés après 12h → rien ne s'affichait)
     //   1. L'heure de la navette n'est plus prise au mot : quand la réponse change la consigne, une fenêtre demande « déjà partie ? » (dlc_watch/_navgo_<jour>).
     //      OUI = plus d'envoi aujourd'hui : prochaine navette avant la DLC, sinon partage équipe. NON = part à ROB aujourd'hui (redemandé après 45 min).
@@ -5910,9 +5913,15 @@
         if (!c) { setErr('Entre ton code personnel.'); return; }
         setBusy(true); setErr('');
         try {
+          // V12.48 — chauffeur : case « Retour PDP » du registre vérifiée AVANT de changer de jeton (un code refusé ne prend pas la place du chauffeur)
+          let chk = null;
+          if (isPdp) {
+            try { chk = await flPost({ action: 'rungis_driver_check', code: c }); } catch (e) { chk = { ok: false, error: e.message }; }
+            if (chk && chk.ok && !chk.pdp) { setCode(''); setBusy(false); setErr('Ce code n\'a pas la case « Retour PDP » cochée dans le registre.'); return; }
+          }
           const r = await kbStaffLogin(c, session.role === 'distrib' ? 'distrib' : 'prep', session.role === 'distrib' ? session.site : undefined);
           setCode(''); setBusy(false);
-          if (isPdp && r.kbRole !== 'pdp') { setErr('Ce code n\'est pas un code chauffeur.'); return; }
+          if (isPdp && r.kbRole !== 'pdp' && !(chk && chk.ok && chk.pdp)) { setErr('Vérification du code chauffeur impossible (' + ((chk && chk.error) || 'serveur') + '). Réessaie.'); return; }
           if (!isPdp && r.kbRole === 'pdp') { onLogout(); return; } // code chauffeur sur un poste prépa : on repasse par la connexion
           onUnlock(r);
         } catch (e) { setBusy(false); setCode(''); setErr(kbErrMsg(e)); }
@@ -11470,7 +11479,7 @@
         const s = document.createElement('script');
         s.src = src; s.async = true; s.setAttribute('data-dyn', src);
         s.onload = () => resolve();
-        s.onerror = () => reject(new Error('Échec du chargement : ' + src));
+        s.onerror = () => { s.remove(); reject(new Error('Échec du chargement : ' + src)); }; // V12.48 — retiré : un 2e essai recharge vraiment
         document.head.appendChild(s);
       });
     }
@@ -11517,8 +11526,9 @@
         lastRef.current = { code, t: now };
         try { navigator.vibrate && navigator.vibrate(60); } catch(e){}
         beep();
-        onDetected(code);
+        onDetRef.current(code); // V12.48 — toujours la fonction du dernier affichage (avant : celle de l'ouverture de la caméra, listes encore vides)
       };
+      const onDetRef = React.useRef(onDetected); onDetRef.current = onDetected;
 
       React.useEffect(() => {
         let cancelled = false;
@@ -43228,6 +43238,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         const q = kbQrParse(txt);
         if (!q) { setScanMsg({ bad: true, t: '❓ QR inconnu', s: 'Ce n\'est pas une étiquette Kelbongoo.' }); return; }
         const l = lines.find(x => x.id === q.id);
+        if (!l && enl.raw === undefined) { setScanMsg({ warn: true, t: '⏳ Livraisons en cours de chargement', s: 'Garde le QR dans le cadre quelques secondes.' }); return; } // V12.48
         if (!l) { const u = kbDrvUnknownQr(q.id, enl.list); setScanMsg(u ? { bad: true, t: u.t, s: u.s } : { bad: true, t: '⚠️ Pas dans les livraisons du moment', s: 'Regarde la date sur l\'étiquette, ou préviens le bureau.' }); return; }
         if (!canWrite) { setScanMsg({ bad: true, t: 'Lecture seule', s: '' }); return; }
         const N = Math.max(1, (l.units || []).length || q.n), unit = (l.units || [])[q.k - 1] || 'Support';
@@ -50884,7 +50895,7 @@ ${doc.img ? '<p style="font-size:13px;color:#555">📎 Photo jointe.</p>' : ''}
         lockedRef.current = false;
         setIdleLock(false);
         if (r && r.name && r.name !== session.name) {
-          const upd = { ...session, name: r.name, uid: r.uid || session.uid, confirmedAt: new Date().toISOString(), lastSeen: new Date().toISOString() };
+          const upd = { ...session, ...(session.role === 'pdp' ? { viaPrep: r.kbRole !== 'pdp' } : {}), name: r.name, uid: r.uid || session.uid, confirmedAt: new Date().toISOString(), lastSeen: new Date().toISOString() };
           try { localStorage.setItem('kb_session_v3', JSON.stringify(upd)); } catch (e) {}
           setSession(upd);
         }
