@@ -830,7 +830,9 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.62';
+    const APP_VERSION = 'V12.63';
+    // V12.63 — (31/12/2026) Avancement de la prépa : si une tablette pas à jour envoie encore l'ancien compteur (ou rien), le Master le calcule
+    //   lui-même depuis la prépa (toutes les 60 s, seulement dans ce cas) → plus jamais bloqué par une tablette.
     // V12.62 — (31/12/2026) 🥬 AVANCEMENT DE LA PRÉPA EN VRAIES LIGNES (Henry : « 25 % depuis 13h alors que ça avance »).
     //   Avant : % = produits finis dans TOUS les lieux (affichés « lignes ») → bloqué à 68/269 tant que des lieux n'étaient pas commencés ;
     //   l'heure de fin estimée en dépendait (15h57 annoncé pour 1 100 lignes restantes). Maintenant : lignes traitées / lignes à faire,
@@ -23597,6 +23599,28 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     // V12.62 — avancement en lignes ; tablette restée sur une ancienne version (pas de lignes) → produits, dit comme tel
     function kbLinePct(d, t) { return t > 0 ? (d >= t ? 100 : Math.min(99, Math.round(100 * d / t))) : 0; }
     function kbAggProg(a) { const L = !!(a && Number(a.lt) > 0); const d = Number(a && (L ? a.ld : a.d)) || 0, t = Number(a && (L ? a.lt : a.t)) || 0; return { d, t, pct: kbLinePct(d, t), u: L ? 'lignes' : 'produits finis partout' }; }
+    function useKbAggLines(raw, day) {
+      const [own, setOwn] = React.useState(null);
+      const need = !!day && !(raw && Number(raw.lt) > 0) && !(raw && raw.closed);
+      React.useEffect(() => {
+        if (!need) return;
+        let stop = false;
+        const run = async () => {
+          try {
+            const [od, prep] = await Promise.all([storage.getDoc(`day_${day}_orders`, 'data'), storage.getAll(`day_${day}_prep`)]);
+            const ob = kbPsOrdersIndex((od && od.orders) || []).ob, st = {}, lm = {};
+            (prep || []).forEach(d => { const k = kbPsKey(d.id); if (!k) return; const id = k.seg.join('||'); if (k.pfx === 'st') st[id] = d.v; else if (k.pfx === 'lm') lm[id] = 1; });
+            const sites = {}; let ld = 0, lt = 0;
+            Object.values(ob).forEach(o => { const s = sites[o.site] || (sites[o.site] = { ld: 0, lt: 0 }); Object.keys(o.items).forEach(p => {
+              const x = st[[o.site, o.cl, p].join('||')], h = x === 'done' || x === 'rupture' || x === 'partiel' || !!lm[o.site + '||' + p]; s.lt++; lt++; if (h) { s.ld++; ld++; } }); });
+            if (!stop) setOwn({ day, ld, lt, sites });
+          } catch (e) { console.warn('avancement prépa', e); }
+        };
+        run(); const iv = setInterval(kbAwake(run), 60000);
+        return () => { stop = true; clearInterval(iv); };
+      }, [need, day]);
+      return need && own && own.day === day && own.lt > 0 ? { ...(raw || {}), day, ld: own.ld, lt: own.lt, sites: own.sites } : raw;
+    }
     const kbSiteProg = v => Number(v && v.lt) > 0 ? { done: Number(v.ld) || 0, total: Number(v.lt) } : { done: Number(v && v.done) || 0, total: Number(v && v.total) || 0 };
     const kbEtaHm = (ms) => new Date(ms).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }).replace(':', 'h');
     // V11.53 · V11.55 — « au vu de la cadence actuelle » : fin de MU puis fin de prépa estimées.
@@ -33920,7 +33944,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const byRole = (r) => online.filter(p => p.role === r).length;
       const muToday = people.filter(p => p.day === today).reduce((t, p) => t + (Number(p.muToday) || 0), 0);
       const muNow = online.filter(p => String(p.task || '').startsWith('MU ·'));
-      const agg = prepDay ? pres.find(p => p.id === '~prep_' + prepDay) : null;
+      const agg = useKbAggLines(prepDay ? pres.find(p => p.id === '~prep_' + prepDay) : null, prepDay); // V12.63
       const AP = kbAggProg(agg), pct = AP.pct; // V12.62
       const closed = !!(meta && meta.closed) || !!(agg && agg.closed);
       const real = (o) => !o._test;
@@ -34608,7 +34632,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const people = (pres || []).filter(p => p && p.name && !String(p.id || '').startsWith('~'));
       const online = people.filter(p => now - (p.at || 0) < 3 * 60000).sort((a, b) => (b.taskAt || b.at || 0) - (a.taskAt || a.at || 0));
       const offline = people.filter(p => now - (p.at || 0) >= 3 * 60000 && p.day === todayKey()).sort((a, b) => (b.at || 0) - (a.at || 0));
-      const agg = (pres || []).find(p => p.id === '~prep_' + prepDay);
+      const agg = useKbAggLines((pres || []).find(p => p.id === '~prep_' + prepDay), prepDay); // V12.63
       const ROLE = { prep: ['🥬', 'Prépa', '#2f5326'], distrib: ['🛍️', 'Distrib', '#1565c0'], pdp: ['🚚', 'Chauffeur', '#7b1fa2'], master: ['👑', 'Master', '#8a4b00'] };
       const Bar = ({ d, t, color }) => !t ? null : (
         <div style={{ height: 10, background: 'var(--bg-muted)', borderRadius: 6, overflow: 'hidden', marginTop: 6 }}><div style={{ width: Math.round(100 * d / t) + '%', height: '100%', background: color || 'var(--accent)' }} /></div>);
