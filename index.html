@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.54) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.58) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -748,7 +748,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.54';
+const APP_VERSION = 'V12.58';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -5637,7 +5637,9 @@ function addDays(dayKey, n) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 let _kbSameDay = {},
-  _kbSameDayAt = 0;
+  _kbSameDayAt = 0,
+  _kbCamion = {},
+  _kbSameDayOk = false;
 function kbIsSameDay(d) {
   return !!(d && _kbSameDay && _kbSameDay[d]);
 }
@@ -5655,6 +5657,11 @@ function kbPrepDayFor(d) {
   for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, -1);
   return x;
 }
+function kbPrepBefore(d) {
+  let x = addDays(d, -1);
+  for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, -1);
+  return x;
+}
 function kbCloseAt(d) {
   return new Date(kbPrepDayFor(d) + 'T10:00:00').getTime();
 }
@@ -5663,6 +5670,8 @@ async function kbSameDayLoad(force) {
   try {
     const d = await storage.getDoc('app_config', 'prep_jour_meme');
     _kbSameDay = d && d.days || {};
+    _kbCamion = d && d.camion || {};
+    _kbSameDayOk = true;
   } catch (_) {}
   _kbSameDayAt = Date.now();
   return _kbSameDay;
@@ -27550,49 +27559,113 @@ function KbReplTag({
 }
 function KbSameDayCard() {
   const showToast = React.useContext(ToastContext);
-  const [days, setDays] = React.useState(null);
+  const [st, setSt] = React.useState(null);
   const [nd, setNd] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [, force] = React.useState(0);
   React.useEffect(() => {
-    kbSameDayLoad(true).then(d => setDays({
-      ...(d || {})
-    })).catch(() => setDays({}));
+    kbSameDayLoad(true).then(() => setSt(_kbSameDayOk ? {
+      days: {
+        ..._kbSameDay
+      },
+      camion: {
+        ..._kbCamion
+      }
+    } : false));
+  }, []);
+  React.useEffect(() => {
+    const f = () => force(x => x + 1);
+    window.addEventListener('kb-lieux', f);
+    return () => window.removeEventListener('kb-lieux', f);
   }, []);
   const save = async next => {
+    setBusy(true);
     try {
       await storage.setDoc('app_config', 'prep_jour_meme', {
-        days: next,
+        days: next.days,
+        camion: next.camion,
         at: Date.now()
       }, {
         replace: true
       });
-      _kbSameDay = next;
+      _kbSameDay = next.days;
+      _kbCamion = next.camion;
       _kbSameDayAt = Date.now();
-      setDays({
-        ...next
-      });
+      _kbSameDayOk = true;
+      setSt(next);
       window.dispatchEvent(new CustomEvent('active-day-change', {
         detail: {
           dayKey: activeDay()
         }
       }));
-      showToast('📅 Prépa le jour même enregistrée');
+      const ok = await kbDrvAuxPublish(null);
+      showToast(ok ? '📅 Enregistré' : '⚠️ Enregistré, mais pas transmis au chauffeur');
     } catch (e) {
       showToast('Erreur : ' + e.message);
+    } finally {
+      setBusy(false);
     }
+  };
+  const setMode = (d, same) => {
+    const days = {
+        ...st.days
+      },
+      camion = {
+        ...st.camion
+      };
+    if (same) {
+      days[d] = true;
+      delete camion[d];
+    } else delete days[d];
+    save({
+      days,
+      camion
+    });
+  };
+  const setCam = (d, on) => {
+    const camion = {
+      ...st.camion
+    };
+    if (on) camion[d] = true;else delete camion[d];
+    save({
+      days: st.days,
+      camion
+    });
   };
   const t = todayKey();
-  const list = Object.keys(days || {}).filter(d => days[d]).sort();
-  const lbl = d => {
-    try {
-      return new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', {
-        weekday: 'long',
-        day: 'numeric',
-        month: 'long'
-      });
-    } catch (e) {
-      return d;
+  const L = d => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long'
+  });
+  const early = d => kbPrepBefore(d) < addDays(d, -1);
+  const list = (() => {
+    if (!st) return [];
+    const o = new Set(Object.keys(st.days).filter(d => st.days[d] && d >= t));
+    for (let i = 0; i <= 90; i++) {
+      const d = addDays(t, i);
+      if (isDistribDay(d) && early(d)) o.add(d);
     }
-  };
+    return [...o].sort();
+  })();
+  const opt = (on, dis) => ({
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    gap: 10,
+    width: '100%',
+    minHeight: 48,
+    textAlign: 'left',
+    padding: '8px 12px',
+    borderRadius: 10,
+    fontSize: 15,
+    fontWeight: 700,
+    color: '#111',
+    cursor: dis ? 'default' : 'pointer',
+    opacity: dis ? .5 : 1,
+    border: '2px solid ' + (on ? '#ea580c' : '#d6d3d1'),
+    background: on ? '#fff7ed' : '#fff'
+  });
   return React.createElement("div", {
     className: "card",
     style: {
@@ -27601,56 +27674,126 @@ function KbSameDayCard() {
     }
   }, React.createElement("strong", {
     style: {
-      fontSize: 15
+      fontSize: 16
     }
-  }, "\uD83D\uDCC5 Pr\xE9pa le jour m\xEAme"), React.createElement("p", {
+  }, "\uD83D\uDCC5 Pr\xE9pa autour d'un jour ferm\xE9"), React.createElement("p", {
     style: {
-      fontSize: 12,
-      color: 'var(--ink-mute)',
-      margin: '4px 0 8px'
+      fontSize: 13,
+      color: 'var(--ink-soft)',
+      margin: '4px 0 10px'
     }
-  }, "Quand la pr\xE9pa est ferm\xE9e la veille (jour f\xE9ri\xE9), les commandes d'un jour sont pr\xE9par\xE9es ", React.createElement("b", null, "le matin m\xEAme"), ". Ce jour-l\xE0, tant que sa pr\xE9pa n'est pas cl\xF4tur\xE9e, la Pr\xE9pa et la MU travaillent sur la distribution ", React.createElement("b", null, "du jour"), " (pas le lendemain). Apr\xE8s la cl\xF4ture, elles repassent sur le lendemain. Pas de rajout F&L Rungis automatique ce jour-l\xE0."), days === null ? React.createElement("div", null, "Chargement\u2026") : React.createElement("div", {
+  }, "Quand la veille d'une distribution est ferm\xE9e, choisis quand on la pr\xE9pare, et si le camion la prend avec celle du jour. Les dates s'affichent toutes seules d'apr\xE8s les fermetures (Horaires exceptionnels, juste dessous)."), st === null ? React.createElement("div", null, "Chargement\u2026") : st === false ? React.createElement("div", {
+    style: {
+      color: 'var(--danger)',
+      fontWeight: 700
+    }
+  }, "\u26A0\uFE0F R\xE9glage illisible. Recharge la page.") : React.createElement("div", {
     className: "stack",
     style: {
-      gap: 6
+      gap: 10
     }
   }, !list.length && React.createElement("div", {
     style: {
-      fontSize: 13,
+      fontSize: 14,
       color: 'var(--ink-mute)'
     }
-  }, "Aucune date."), list.map(d => React.createElement("div", {
-    key: d,
+  }, "Aucune date \xE0 r\xE9gler."), list.map(d => {
+    const same = !!st.days[d],
+      can = early(d),
+      prep = kbPrepBefore(d),
+      cam = !!st.camion[d],
+      veille = addDays(d, -1);
+    return React.createElement("div", {
+      key: d,
+      style: {
+        border: '1px solid var(--line)',
+        borderRadius: 12,
+        padding: 10,
+        background: '#fafaf9',
+        color: '#111'
+      }
+    }, React.createElement("div", {
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        marginBottom: 8
+      }
+    }, React.createElement("b", {
+      style: {
+        flex: 1,
+        fontSize: 17
+      }
+    }, "Distribution du ", L(d), d === t ? ' (aujourd\'hui)' : ''), same && !can && React.createElement("button", {
+      type: "button",
+      className: "btn-secondary",
+      disabled: busy,
+      title: "Retirer cette date",
+      onClick: () => setMode(d, false),
+      style: {
+        fontSize: 13,
+        padding: '4px 10px'
+      }
+    }, "\uD83D\uDDD1")), React.createElement("div", {
+      className: "stack",
+      style: {
+        gap: 6
+      }
+    }, React.createElement("button", {
+      type: "button",
+      role: "radio",
+      "aria-checked": !same,
+      disabled: busy || !can,
+      onClick: () => same && setMode(d, false),
+      style: opt(!same, !can)
+    }, React.createElement("span", null, !same ? '🔘' : '⚪'), React.createElement("span", null, can ? 'Préparée avant : ' + L(prep) : 'Préparée avant')), React.createElement("button", {
+      type: "button",
+      role: "radio",
+      "aria-checked": same,
+      disabled: busy,
+      onClick: () => !same && setMode(d, true),
+      style: opt(same, false)
+    }, React.createElement("span", null, same ? '🔘' : '⚪'), React.createElement("span", null, "Pr\xE9par\xE9e le matin m\xEAme")), !can && React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: '#9a3412'
+      }
+    }, "Pour la pr\xE9parer avant, mets d'abord tous les lieux ferm\xE9s le ", L(veille), ", dans Horaires exceptionnels."), !same && can && React.createElement("button", {
+      type: "button",
+      role: "checkbox",
+      "aria-checked": cam,
+      disabled: busy,
+      onClick: () => setCam(d, !cam),
+      style: {
+        ...opt(cam, false),
+        alignItems: 'flex-start',
+        border: '2px solid ' + (cam ? '#5e35b1' : '#d6d3d1'),
+        background: cam ? '#ede7f6' : '#fff',
+        marginTop: 4
+      }
+    }, React.createElement("span", {
+      style: {
+        fontSize: 20
+      }
+    }, cam ? '☑️' : '⬜'), React.createElement("span", null, "\uD83D\uDE9A Le ", L(prep), ", le camion prend ", isDistribDay(prep) ? 'la livraison du jour + ' : '', "celle du ", L(d), React.createElement("span", {
+      style: {
+        display: 'block',
+        fontSize: 13,
+        fontWeight: 500,
+        marginTop: 2
+      }
+    }, cam ? 'Le chauffeur voit les deux dans ce qu\'il doit prendre.' : 'Pas coché : ce jour-là, le chauffeur voit seulement les commandes du jour.'))), same && React.createElement("div", {
+      style: {
+        fontSize: 13,
+        color: 'var(--ink-soft)'
+      }
+    }, "Ce matin-l\xE0, la Pr\xE9pa et la MU travaillent sur la distribution du jour jusqu'\xE0 la cl\xF4ture. Pas de rajout F&L Rungis automatique.")));
+  }), React.createElement("div", {
     style: {
-      display: 'flex',
-      alignItems: 'center',
-      gap: 8,
-      justifyContent: 'space-between',
-      background: d < t ? '#f3f3f3' : '#fff7ed',
-      borderRadius: 8,
-      padding: '6px 10px'
+      fontSize: 14,
+      fontWeight: 700
     }
-  }, React.createElement("span", {
-    style: {
-      fontSize: 15,
-      fontWeight: 700,
-      textTransform: 'capitalize',
-      opacity: d < t ? .6 : 1
-    }
-  }, lbl(d), d === t ? ' · aujourd\'hui' : ''), React.createElement("button", {
-    className: "btn-secondary",
-    style: {
-      fontSize: 13,
-      padding: '4px 10px'
-    },
-    onClick: () => {
-      const n = {
-        ...days
-      };
-      delete n[d];
-      save(n);
-    }
-  }, "\uD83D\uDDD1"))), React.createElement("div", {
+  }, "Autre date pr\xE9par\xE9e le matin m\xEAme"), React.createElement("div", {
     style: {
       display: 'flex',
       gap: 8
@@ -27668,13 +27811,11 @@ function KbSameDayCard() {
       fontSize: 15
     }
   }), React.createElement("button", {
+    type: "button",
     className: "btn-primary",
-    disabled: !/^\d{4}-\d{2}-\d{2}$/.test(nd),
+    disabled: busy || !/^\d{4}-\d{2}-\d{2}$/.test(nd) || nd < t,
     onClick: () => {
-      save({
-        ...days,
-        [nd]: true
-      });
+      setMode(nd, true);
       setNd('');
     }
   }, "\u2795 Ajouter"))));
@@ -42976,7 +43117,7 @@ function kbQrLoadedMirror(l, doc) {
     if (doc.status === 'ok') kbQrPut(day + '/loaded/' + site + '/' + id, {
       at: Date.now(),
       by: String(doc.by || '').slice(0, 60),
-      label: String(l.label || '').slice(0, 120),
+      label: (String(l.label || '') + (l.kind === 'roll' && l.when > day ? ' (pour ' + kbDrvDayTxt(l.when) + ')' : '')).slice(0, 120),
       n: (l.units || []).length,
       via: doc.via || 'bouton'
     }).catch(() => {});else {
@@ -45316,6 +45457,7 @@ function KbLieuxPage({
       setLieux(lx);
       setDirty(false);
       kbLieuxPublish(lx);
+      kbDrvAuxPublish(null);
       showToast('✓ Lieux & horaires enregistrés — appliqués partout');
     } catch (e) {
       showToast('Erreur : ' + e.message);
@@ -47511,6 +47653,7 @@ function KbTourneeUniquePage({
       setC({
         ...kbTourCfg()
       });
+      kbDrvAuxPublish(null);
       try {
         window.dispatchEvent(new CustomEvent('kb:tour'));
       } catch (_) {}
@@ -81454,7 +81597,7 @@ function kbRungisStops(lieux, day) {
     const L = S[c];
     if (!L.rungis) return;
     const days = L.days || [];
-    const forDay = L.rungis === 'midi' ? days.includes(dow) ? day : null : days.includes(dowT) ? dayT : null;
+    const forDay = L.rungis === 'midi' ? days.includes(dow) ? day : _kbCamion[dayT] && !kbIsSameDay(dayT) && kbPrepDayFor(dayT) === day && days.includes(dowT) ? dayT : null : days.includes(dowT) ? dayT : null;
     if (!forDay) return;
     const hrs = kbLieuHours(lieux, c, forDay);
     shops.push({
@@ -85271,7 +85414,19 @@ function RungisDriverHome({
   React.useEffect(() => storage.subscribe('rungis_runs', a => setRuns(a || [])), []);
   React.useEffect(() => storage.subscribe('rungis_picks', a => setPicks(a || [])), []);
   const from = addDays(todayKey(), -1),
-    to = addDays(todayKey(), 1);
+    to = addDays(todayKey(), 1),
+    far = addDays(todayKey(), 8);
+  const [gcfg, setGcfg] = React.useState(null);
+  React.useEffect(() => kbDocSub('gps_config', 'main', d => setGcfg(d || {})), []);
+  const dLieux = React.useMemo(() => kbDrvLieux(gcfg), [gcfg]);
+  const gpsOn = !!(gcfg && gcfg.gpsOn === true);
+  React.useEffect(() => {
+    if (gcfg && !gpsOn && view === 'gps') {
+      kbGpsResumeClear();
+      setGpsInit(null);
+      setView('home');
+    }
+  }, [gcfg, gpsOn, view]);
   const pk = React.useMemo(() => {
     const m = {};
     (picks || []).forEach(p => {
@@ -85279,7 +85434,7 @@ function RungisDriverHome({
     });
     return m;
   }, [picks]);
-  const lines = React.useMemo(() => kbRungisDeliveryLines(enl.list, runs, from, to).filter(l => String(l.site || '').toUpperCase() !== 'PDP' && !(pk[l.id] && pk[l.id].status === 'hidden')), [enl.list, runs, from, to, pk]);
+  const lines = React.useMemo(() => kbRungisDeliveryLines(enl.list, runs, from, far).filter(l => (l.when <= to || kbDrvEve(l, dLieux) === todayKey()) && String(l.site || '').toUpperCase() !== 'PDP' && !(pk[l.id] && pk[l.id].status === 'hidden')), [enl.list, runs, from, to, pk, dLieux]);
   const livTodo = lines.filter(l => !l.info && !l.refused && !(pk[l.id] && pk[l.id].status)).length;
   const prenom = String(session.name || '').trim().split(/\s+/)[0] || 'toi';
   React.useEffect(() => {
@@ -85343,9 +85498,9 @@ function RungisDriverHome({
     pk: pk,
     enl: enl,
     autoScan: autoScan,
-    onGps: openGps
+    onGps: gpsOn ? openGps : null
   }));
-  if (view === 'gps') return React.createElement(KbTruckGps, {
+  if (view === 'gps' && gpsOn) return React.createElement(KbTruckGps, {
     session: session,
     initTour: gpsInit,
     onClose: () => {
@@ -85479,7 +85634,7 @@ function RungisDriverHome({
       opacity: .9,
       marginTop: 4
     }
-  }, "Palette \xB7 roll \xB7 dolly : \xE0 prendre aujourd'hui ou pas, et o\xF9 la mettre dans le camion"))), React.createElement("button", {
+  }, "Palette \xB7 roll \xB7 dolly : \xE0 prendre aujourd'hui ou pas, et o\xF9 la mettre dans le camion"))), gpsOn && React.createElement("button", {
     onClick: () => setView('gps'),
     style: {
       display: 'flex',
@@ -85521,7 +85676,10 @@ function RungisDriverHome({
       opacity: .95,
       marginTop: 4
     }
-  }, "Tourn\xE9e du bureau \xB7 \uD83D\uDD13 urgence : tes lieux + meilleur itin\xE9raire"))), React.createElement(Tile, {
+  }, "Tourn\xE9e du bureau \xB7 \uD83D\uDD13 urgence : tes lieux + meilleur itin\xE9raire"))), React.createElement(KbDrvDoubleCard, {
+    dbl: kbDrvDouble(lines, dLieux),
+    lines: lines
+  }), React.createElement(Tile, {
     ic: "\uD83D\uDCE6",
     title: "\xC0 livrer aux boutiques",
     sub: "\xC0 prendre \xE0 PDP : palettes valid\xE9es + rolls Kelbongoo",
@@ -91316,11 +91474,63 @@ function KbGpsSettingsCard() {
       fontSize: 13,
       marginTop: 6
     }
-  }, "Chargement\u2026") : React.createElement(React.Fragment, null, React.createElement("div", {
+  }, "Chargement\u2026") : React.createElement(React.Fragment, null, (() => {
+    const on = !!(cfg && cfg.gpsOn === true);
+    return React.createElement("button", {
+      type: "button",
+      role: "switch",
+      "aria-checked": on,
+      onClick: () => save({
+        gpsOn: !on,
+        gpsOnAt: new Date().toISOString()
+      }, on ? '🧭 GPS du chauffeur désactivé' : '🧭 GPS du chauffeur activé'),
+      style: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        width: '100%',
+        textAlign: 'left',
+        marginTop: 10,
+        padding: '12px 14px',
+        borderRadius: 12,
+        cursor: 'pointer',
+        border: '2px solid ' + (on ? '#2e7d32' : '#90a4ae'),
+        background: on ? '#e8f5e9' : '#eceff1',
+        color: '#111'
+      }
+    }, React.createElement("span", {
+      style: {
+        flex: '0 0 52px',
+        height: 30,
+        borderRadius: 15,
+        background: on ? '#2e7d32' : '#90a4ae',
+        position: 'relative'
+      }
+    }, React.createElement("span", {
+      style: {
+        position: 'absolute',
+        top: 3,
+        left: on ? 25 : 3,
+        width: 24,
+        height: 24,
+        borderRadius: 12,
+        background: '#fff'
+      }
+    })), React.createElement("span", null, React.createElement("b", {
+      style: {
+        display: 'block',
+        fontSize: 17
+      }
+    }, "\uD83E\uDDED GPS du chauffeur : ", on ? 'activé' : 'désactivé'), React.createElement("span", {
+      style: {
+        fontSize: 13
+      }
+    }, on ? 'Touche pour le retirer de son écran.' : 'Caché sur son écran. L\'ordre de livraison, les heures et la feuille de route WhatsApp restent. Sa position en direct n\'est plus partagée.')));
+  })(), React.createElement("div", {
     style: {
       fontSize: 15,
       fontWeight: 700,
-      marginTop: 8
+      marginTop: 14
     }
   }, "\uD83D\uDEA6 Cl\xE9 TomTom (trafic en direct, satellite)"), React.createElement("div", {
     style: {
@@ -91448,6 +91658,7 @@ function KbDriverLiveCard({
         lieux: lite,
         lieuxAt: new Date().toISOString()
       }).catch(() => {});
+      return kbTourLoad().then(() => kbDrvAuxPublish(cfg || {}));
     }).catch(() => {});
   }, [cfg === undefined, isAdmin]);
   const rows = (live || []).filter(d => d && d.lat != null && d.at && now - Date.parse(d.at) < 12 * 3600000).sort((a, b) => String(b.at).localeCompare(String(a.at)));
@@ -93443,7 +93654,143 @@ const KB_DRV_ENDS = [{
   k: 'RUNGIS',
   l: '🏭 Rungis'
 }];
+function kbDrvTruckSite(lieux, site) {
+  const L = lieux && lieux.sites && lieux.sites[site],
+    T = lieux && Array.isArray(lieux.tourSites) && lieux.tourSites.length ? lieux.tourSites : kbTourCfg().sites;
+  return !!(L && L.rungis) || T.includes(site);
+}
+const kbDrvAv = (lieux, d) => (lieux && Array.isArray(lieux.avance) ? lieux.avance : []).find(x => x && x.day === d) || null;
+function kbDrvEve(l, lieux) {
+  if (!l || l.kind !== 'roll' || !l.when || !kbDrvTruckSite(lieux, l.site)) return '';
+  const a = kbDrvAv(lieux, l.when);
+  return a && a.prep || '';
+}
+function kbDrvDouble(lines, lieux) {
+  const t = todayKey(),
+    a = (lieux && lieux.avance || []).find(x => x && x.prep === t && x.day > t);
+  return a ? {
+    day: a.day,
+    today: isDistribDay(t),
+    ls: (lines || []).filter(l => l.when === a.day && kbDrvEve(l, lieux) === t)
+  } : null;
+}
+const kbDrvDayTxt = d => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', {
+  weekday: 'long',
+  day: 'numeric'
+});
+function KbDrvDoubleCard({
+  dbl,
+  lines
+}) {
+  if (!dbl) return null;
+  const sup = a => {
+    const u = a.flatMap(l => l.units || []),
+      r = u.filter(x => x === 'Roll').length,
+      d = u.length - r;
+    return [r ? r + ' roll' + (r > 1 ? 's' : '') : '', d ? d + (d > 1 ? ' dollies' : ' dolly') : ''].filter(Boolean).join(' + ');
+  };
+  const t = todayKey(),
+    now = (lines || []).filter(l => l.kind === 'roll' && l.when === t),
+    ok = dbl.ls.length > 0;
+  const Row = ({
+    d,
+    ls,
+    wait
+  }) => React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'baseline',
+      gap: 8,
+      padding: '6px 0',
+      borderTop: '1px solid #d1c4e9',
+      fontSize: 17
+    }
+  }, React.createElement("b", {
+    style: {
+      flex: 1,
+      textTransform: 'capitalize'
+    }
+  }, kbDrvDayTxt(d)), React.createElement("span", {
+    style: {
+      fontWeight: 800,
+      textAlign: 'right',
+      color: ls.length ? '#2e7d32' : '#e65100'
+    }
+  }, ls.length ? sup(ls) + ' · ' + [...new Set(ls.map(l => l.site))].sort().join(', ') : wait));
+  return React.createElement("div", {
+    style: {
+      border: '4px solid #5e35b1',
+      borderRadius: 18,
+      background: '#ede7f6',
+      color: '#111',
+      padding: '12px 14px'
+    }
+  }, React.createElement("div", {
+    style: {
+      fontSize: 22,
+      fontWeight: 900,
+      color: '#4527a0'
+    }
+  }, "\uD83C\uDF84 ", dbl.today ? '2 distributions à prendre en une fois' : 'À prendre aujourd\'hui pour ' + kbDrvDayTxt(dbl.day)), React.createElement("div", {
+    style: {
+      fontSize: 15,
+      fontWeight: 600,
+      margin: '2px 0 8px'
+    }
+  }, "C'est ferm\xE9 demain : les rolls de ", kbDrvDayTxt(dbl.day), " partent aussi aujourd'hui."), dbl.today && React.createElement(Row, {
+    d: t,
+    ls: now,
+    wait: "pas de rolls annonc\xE9s"
+  }), React.createElement(Row, {
+    d: dbl.day,
+    ls: dbl.ls,
+    wait: "\u23F3 pas encore pr\xEAts"
+  }), !ok && React.createElement("div", {
+    style: {
+      fontSize: 16,
+      fontWeight: 800,
+      color: '#e65100',
+      marginTop: 6
+    }
+  }, "Attends-les avant de partir. Ils s'affichent ici d\xE8s que la pr\xE9pa les annonce."));
+}
+function kbDrvAvance() {
+  const t = addDays(todayKey(), -7);
+  return Object.keys(_kbCamion).filter(d => _kbCamion[d] && d >= t && !kbIsSameDay(d) && kbPrepDayFor(d) < addDays(d, -1)).sort().map(d => ({
+    day: d,
+    prep: kbPrepDayFor(d)
+  }));
+}
+async function kbDrvAuxPublish(cfg) {
+  await Promise.all([kbSameDayLoad(), kbTourLoad()]);
+  if (!_kbSameDayOk) return false;
+  const a = {
+      avance: kbDrvAvance(),
+      tourSites: kbTourCfg().sites.slice()
+    },
+    c = cfg || {},
+    k = x => JSON.stringify((x || []).map(y => y.day + y.prep));
+  if (cfg && k(c.avance) === k(a.avance) && Array.isArray(c.avance) && JSON.stringify(c.tourSites || null) === JSON.stringify(a.tourSites)) return true;
+  try {
+    await storage.setDoc('gps_config', 'main', a);
+    return true;
+  } catch (e) {
+    console.warn('copie chauffeur', e);
+    return false;
+  }
+}
+const kbDrvLieux = g => {
+  const L = g && g.lieux || kbLieuxCached() || null;
+  return g && (g.avance || g.tourSites) ? {
+    ...(L || {}),
+    avance: g.avance,
+    tourSites: g.tourSites
+  } : L;
+};
 function kbDrvPickDay(l, lieux) {
+  const eve = kbDrvEve(l, lieux);
+  if (eve && todayKey() < l.when) return eve;
+  if (l && l.kind === 'roll' && !kbIsSameDay(l.when) && kbPrepDayFor(l.when) < addDays(l.when, -1)) return l.when;
   if (l && l.kind === 'roll') {
     const L = lieux && lieux.sites && lieux.sites[l.site];
     return L && L.rungis === 'veille' ? kbPrepDayFor(l.when) : l.when;
@@ -93707,7 +94054,7 @@ function kbDrvVerdict(l, ctx) {
     k: late ? 'late' : 'today',
     ok: true,
     t: late ? '✅ OUI · à prendre aujourd\'hui' : '✅ OUI · à prendre aujourd\'hui',
-    s: lateTxt
+    s: lateTxt || (l.when > today && l.kind === 'roll' && kbDrvEve(l, lieux) ? '🎄 Pour la distribution de ' + kbDrvDayTxt(l.when) : '')
   };
   if (late && det != null && det <= KB_DRV_DETOUR_MIN) return {
     ...base,
@@ -93837,7 +94184,7 @@ function KbDrvTourCard({
       }
     }, sub) : null);
   };
-  const gpsBtn = plan && plan.order.length > 0 && React.createElement("button", {
+  const gpsBtn = onGps && plan && plan.order.length > 0 && React.createElement("button", {
     type: "button",
     onClick: () => onGps(plan),
     style: {
@@ -94184,7 +94531,8 @@ function RungisLivraisonView({
   const [gtour, setGtour] = React.useState(null);
   React.useEffect(() => kbDocSub('gps_config', 'main', d => setGcfg(d || {})), []);
   React.useEffect(() => kbDocSub('gps_tour', today, d => setGtour(d)), [today]);
-  const lieux = React.useMemo(() => gcfg && gcfg.lieux || kbLieuxCached() || null, [gcfg]);
+  const lieux = React.useMemo(() => kbDrvLieux(gcfg), [gcfg]);
+  const dbl = kbDrvDouble(lines, lieux);
   const places = React.useMemo(() => kbGpsPlaces(lieux), [lieux]);
   const [dtour, setDtourS] = useKbDrvTour(today);
   const bureau = React.useMemo(() => kbDrvBureauIds(gtour), [gtour]);
@@ -94851,7 +95199,7 @@ function RungisLivraisonView({
         fontWeight: 600,
         color: '#607d8b'
       }
-    }, "\xB7 ", r.l.label)))))));
+    }, "\xB7 ", r.l.label, dbl && r.l.kind === 'roll' && r.l.when > today ? ' · 🎄 ' + kbDrvDayTxt(r.l.when) : '')))))));
   })));
   const handled = actionable.filter(l => pk[l.id] && pk[l.id].status).length;
   const done = actionable.length > 0 && handled === actionable.length;
@@ -94887,7 +95235,10 @@ function RungisLivraisonView({
     style: {
       color: '#c62828'
     }
-  }, "\u274C Pas pris"), " = une alerte part au bureau.")), React.createElement(KbDrvTourCard, {
+  }, "\u274C Pas pris"), " = une alerte part au bureau.")), React.createElement(KbDrvDoubleCard, {
+    dbl: dbl,
+    lines: lines
+  }), React.createElement(KbDrvTourCard, {
     cands: cands,
     places: places,
     bureau: bureau,
@@ -94897,7 +95248,7 @@ function RungisLivraisonView({
     planErr: planErr,
     busy: planBusy,
     recalc: () => setPlanTick(x => x + 1),
-    onGps: pl => onGps && onGps(pl),
+    onGps: onGps ? pl => onGps(pl) : null,
     who: session && session.name
   }), canWrite && offToday.length > 0 && React.createElement("div", {
     style: {
@@ -95455,7 +95806,18 @@ function RungisLivraisonView({
           fontWeight: 600
         }
       }, v.s) : null);
-    })(), React.createElement("div", {
+    })(), dbl && l.kind === 'roll' && l.when >= today && React.createElement("div", {
+      style: {
+        display: 'inline-block',
+        background: l.when > today ? '#5e35b1' : '#37474f',
+        color: '#fff',
+        borderRadius: 8,
+        padding: '2px 10px',
+        fontSize: 15,
+        fontWeight: 800,
+        marginBottom: 4
+      }
+    }, l.when > today ? '🎄 ' : '', "Pour ", kbDrvDayTxt(l.when)), React.createElement("div", {
       style: {
         fontSize: 21,
         fontWeight: 700,
@@ -95633,7 +95995,17 @@ function RungisLivraisonView({
       textAlign: 'left'
     },
     onClick: e => e.stopPropagation()
-  }, leftToday.length ? React.createElement(React.Fragment, null, React.createElement("div", {
+  }, dbl && !dbl.ls.length && React.createElement("div", {
+    style: {
+      background: '#5e35b1',
+      color: '#fff',
+      borderRadius: 12,
+      padding: '10px 12px',
+      fontSize: 18,
+      fontWeight: 800,
+      marginBottom: 10
+    }
+  }, "\uD83C\uDF84 Les rolls de ", kbDrvDayTxt(dbl.day), " ne sont pas encore pr\xEAts. Attends-les : c'est ferm\xE9 demain."), leftToday.length ? React.createElement(React.Fragment, null, React.createElement("div", {
     style: {
       fontSize: 24,
       fontWeight: 900,
@@ -95670,7 +96042,7 @@ function RungisLivraisonView({
       fontWeight: 700,
       marginTop: 4
     }
-  }, "\u2022 ", x.l.label, x.v.k === 'late' || x.v.k === 'lateDetour' ? React.createElement("span", {
+  }, "\u2022 ", x.l.label, dbl && x.l.kind === 'roll' && x.l.when > today ? ' · 🎄 ' + kbDrvDayTxt(x.l.when) : '', x.v.k === 'late' || x.v.k === 'lateDetour' ? React.createElement("span", {
     style: {
       color: '#e65100'
     }
@@ -97725,9 +98097,17 @@ function RungisEnlClearPage({
     });
     return m;
   }, [picks]);
+  const [, setSd] = React.useState(0);
+  React.useEffect(() => {
+    Promise.all([kbSameDayLoad(), kbLieuxLoad().catch(() => {})]).then(() => setSd(1));
+  }, []);
   const today = todayKey();
   const all = React.useMemo(() => kbRungisDeliveryLines(enl.list, runs, addDays(today, -7), addDays(today, 30)).filter(l => !(pk[l.id] && pk[l.id].status === 'hidden')), [enl.list, runs, today, pk]);
   const pending = enl.list.filter(r => r.status === 'envoye' || r.status === 'attente-23h59');
+  const pickOf = l => l.when > today && kbDrvEve(l, {
+    ...(kbLieuxCached() || {}),
+    avance: kbDrvAvance()
+  }) || l.when;
   const hide = async l => {
     if (!confirm(`Supprimer cette ligne ?\n\n${l.site} · ${l.label}\n\nElle disparaît aussi de l'écran du chauffeur.`)) return;
     try {
@@ -97754,17 +98134,17 @@ function RungisEnlClearPage({
     k: 'today',
     t: "📅 À prendre aujourd'hui",
     c: '#1565c0',
-    f: l => l.when === today
+    f: l => pickOf(l) === today
   }, {
     k: 'next',
     t: '🔜 À venir',
     c: '#2e7d32',
-    f: l => l.when > today
+    f: l => pickOf(l) > today
   }, {
     k: 'past',
     t: '✔️ Passés (7 jours)',
     c: '#607d8b',
-    f: l => l.when < today
+    f: l => pickOf(l) < today
   }];
   const stateOf = l => {
     if (l.info) return ['🥬 dans les rolls Kelbongoo', 'var(--ink-mute)'];
@@ -97901,7 +98281,7 @@ function RungisEnlClearPage({
         fontWeight: 700,
         whiteSpace: 'nowrap'
       }
-    }, kbRgDayLbl(l.when)), React.createElement("td", {
+    }, kbRgDayLbl(pickOf(l))), React.createElement("td", {
       style: {
         padding: 12,
         fontSize: 15,

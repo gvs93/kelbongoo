@@ -830,7 +830,17 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.54';
+    const APP_VERSION = 'V12.58';
+    // V12.58 — (31/12/2026) CHAUFFEUR + PRÉPA AUTOUR D'UN JOUR FERMÉ (remplace la V12.57, jamais publiée) :
+    //   0. Master › Lieux & horaires › « 📅 Prépa autour d'un jour fermé » (ex « Prépa le jour même ») : pour chaque distribution dont la veille est fermée,
+    //      « matin même » OU « avant » (dernier jour ouvert), et case « le camion prend les deux » (app_config/prep_jour_meme.camion). Pas cochée = chauffeur : commandes du jour seulement.
+    //   1. 🎄 Case cochée (jeu. 31/12, ven. 01/01 fermé) : les rolls de la distribution suivante (sam. 02/01) se prennent le jour de la prépa,
+    //      avec ceux du jour. Avant : la liste s'arrêtait à « demain », et le scan aurait dit « NON, prévu samedi ».
+    //      Lieux concernés = livrés par le camion (Lieux & horaires › Rungis) ou cochés dans Tournée unique ; les autres restent au jour de distribution.
+    //      Bandeau « 2 distributions à prendre », état des rolls de samedi (prêts / pas encore), rappel avant « Valider le chargement ».
+    //      Dates cochées + lieux du camion copiés dans gps_config/main (avance, tourSites) : le chauffeur ne lit pas app_config.
+    //   2. 🧭 GPS chauffeur DÉSACTIVÉ par défaut ; Master › Réglages › Camion Rungis › « GPS du chauffeur » (gps_config/main.gpsOn).
+    //      Ordre de livraison, heures d'arrivée et feuille de route WhatsApp restent.
     // V12.54 — (30/12/2026) CONSOMMABLES : mail « Commande consommables » EN PAUSE (demande Henry). Pause par défaut ;
     //   reprise / pause d'un bouton dans Master › Consommables (inventory_meta/consommables.alertPause). Stock, comptage et calcul inchangés.
     //   (V12.53 abandonnée, jamais publiée : base = V12.52.)
@@ -4843,7 +4853,7 @@
     // V10.91 — PRÉPA LE JOUR MÊME (prépa fermée la veille, ex. 11 nov. férié → jeudi préparé jeudi matin) :
     //   Master › Pilotage › 📍 Lieux & horaires › « 📅 Prépa le jour même » → app_config/prep_jour_meme { days: { 'AAAA-MM-JJ': true } }.
     //   Ce jour-là, tant que sa prépa n'est pas clôturée, la prépa (et la MU) travaillent sur la distribution DU JOUR.
-    let _kbSameDay = {}, _kbSameDayAt = 0;
+    let _kbSameDay = {}, _kbSameDayAt = 0, _kbCamion = {}, _kbSameDayOk = false; // V12.58 — camion : { 'AAAA-MM-JJ': true }
     function kbIsSameDay(d) { return !!(d && _kbSameDay && _kbSameDay[d]); }
     // V12.44 — jour normalement ouvert mais TOUS les lieux fermés (horaires exceptionnels)
     function kbAllClosed(d) { return !!d && (DISTRIB_SCHEDULE[new Date(d + 'T12:00:00').getDay()] || []).length > 0 && !isDistribDay(d); }
@@ -4851,11 +4861,13 @@
     function kbNextOpenDay(d) { let x = addDays(d, 1); for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, 1); return x; }
     // jour de prépa d'une distribution = la veille, en sautant les jours fermés (« prépa le jour même » : inchangé)
     function kbPrepDayFor(d) { let x = addDays(d, -1); if (kbIsSameDay(d)) return x; for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, -1); return x; }
+    // V12.58 — dernier jour ouvert avant une distribution, sans tenir compte du « matin même »
+    function kbPrepBefore(d) { let x = addDays(d, -1); for (let i = 0; i < 10 && kbAllClosed(x); i++) x = addDays(x, -1); return x; }
     // clôture des ventes = 10h le jour de la prépa
     function kbCloseAt(d) { return new Date(kbPrepDayFor(d) + 'T10:00:00').getTime(); }
     async function kbSameDayLoad(force) {
       if (!force && _kbSameDayAt && Date.now() - _kbSameDayAt < 60000) return _kbSameDay;
-      try { const d = await storage.getDoc('app_config', 'prep_jour_meme'); _kbSameDay = (d && d.days) || {}; } catch (_) {}
+      try { const d = await storage.getDoc('app_config', 'prep_jour_meme'); _kbSameDay = (d && d.days) || {}; _kbCamion = (d && d.camion) || {}; _kbSameDayOk = true; } catch (_) {}
       _kbSameDayAt = Date.now();
       return _kbSameDay;
     }
@@ -15562,39 +15574,62 @@
       }, "🔄 Remplacé par : ", p._repl.to);
     }
     
-    // V10.91 — Master : dates de « prépa le jour même »
+    // V10.91 · V12.58 — Master : prépa autour d'un jour fermé (le matin même / avant, et le camion prend les deux ou pas)
     function KbSameDayCard() {
       const showToast = React.useContext(ToastContext);
-      const [days, setDays] = React.useState(null);
+      const [st, setSt] = React.useState(null); // { days, camion }
       const [nd, setNd] = React.useState('');
-      React.useEffect(() => { kbSameDayLoad(true).then(d => setDays({ ...(d || {}) })).catch(() => setDays({})); }, []);
+      const [busy, setBusy] = React.useState(false);
+      const [, force] = React.useState(0);
+      React.useEffect(() => { kbSameDayLoad(true).then(() => setSt(_kbSameDayOk ? { days: { ..._kbSameDay }, camion: { ..._kbCamion } } : false)); }, []);
+      React.useEffect(() => { const f = () => force(x => x + 1); window.addEventListener('kb-lieux', f); return () => window.removeEventListener('kb-lieux', f); }, []);
       const save = async (next) => {
+        setBusy(true);
         try {
-          await storage.setDoc('app_config', 'prep_jour_meme', { days: next, at: Date.now() }, { replace: true });
-          _kbSameDay = next; _kbSameDayAt = Date.now(); setDays({ ...next });
+          await storage.setDoc('app_config', 'prep_jour_meme', { days: next.days, camion: next.camion, at: Date.now() }, { replace: true });
+          _kbSameDay = next.days; _kbCamion = next.camion; _kbSameDayAt = Date.now(); _kbSameDayOk = true; setSt(next);
           window.dispatchEvent(new CustomEvent('active-day-change', { detail: { dayKey: activeDay() } }));
-          showToast('📅 Prépa le jour même enregistrée');
-        } catch (e) { showToast('Erreur : ' + e.message); }
+          const ok = await kbDrvAuxPublish(null);
+          showToast(ok ? '📅 Enregistré' : '⚠️ Enregistré, mais pas transmis au chauffeur');
+        } catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
       };
+      const setMode = (d, same) => { const days = { ...st.days }, camion = { ...st.camion }; if (same) { days[d] = true; delete camion[d]; } else delete days[d]; save({ days, camion }); };
+      const setCam = (d, on) => { const camion = { ...st.camion }; if (on) camion[d] = true; else delete camion[d]; save({ days: st.days, camion }); };
       const t = todayKey();
-      const list = Object.keys(days || {}).filter(d => days[d]).sort();
-      const lbl = d => { try { return new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }); } catch (e) { return d; } };
+      const L = d => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+      const early = d => kbPrepBefore(d) < addDays(d, -1); // la veille est fermée
+      const list = (() => { if (!st) return []; const o = new Set(Object.keys(st.days).filter(d => st.days[d] && d >= t)); for (let i = 0; i <= 90; i++) { const d = addDays(t, i); if (isDistribDay(d) && early(d)) o.add(d); } return [...o].sort(); })();
+      const opt = (on, dis) => ({ display: 'flex', alignItems: 'center', justifyContent: 'flex-start', gap: 10, width: '100%', minHeight: 48, textAlign: 'left', padding: '8px 12px', borderRadius: 10, fontSize: 15, fontWeight: 700, color: '#111', cursor: dis ? 'default' : 'pointer', opacity: dis ? .5 : 1, border: '2px solid ' + (on ? '#ea580c' : '#d6d3d1'), background: on ? '#fff7ed' : '#fff' });
       return (
         <div className="card" style={{ padding: '12px 14px', border: '2px solid #ea580c' }}>
-          <strong style={{ fontSize: 15 }}>📅 Prépa le jour même</strong>
-          <p style={{ fontSize: 12, color: 'var(--ink-mute)', margin: '4px 0 8px' }}>Quand la prépa est fermée la veille (jour férié), les commandes d'un jour sont préparées <b>le matin même</b>. Ce jour-là, tant que sa prépa n'est pas clôturée, la Prépa et la MU travaillent sur la distribution <b>du jour</b> (pas le lendemain). Après la clôture, elles repassent sur le lendemain. Pas de rajout F&amp;L Rungis automatique ce jour-là.</p>
-          {days === null ? <div>Chargement…</div> : (
-            <div className="stack" style={{ gap: 6 }}>
-              {!list.length && <div style={{ fontSize: 13, color: 'var(--ink-mute)' }}>Aucune date.</div>}
-              {list.map(d => (
-                <div key={d} style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between', background: d < t ? '#f3f3f3' : '#fff7ed', borderRadius: 8, padding: '6px 10px' }}>
-                  <span style={{ fontSize: 15, fontWeight: 700, textTransform: 'capitalize', opacity: d < t ? .6 : 1 }}>{lbl(d)}{d === t ? ' · aujourd\'hui' : ''}</span>
-                  <button className="btn-secondary" style={{ fontSize: 13, padding: '4px 10px' }} onClick={() => { const n = { ...days }; delete n[d]; save(n); }}>🗑</button>
-                </div>
-              ))}
+          <strong style={{ fontSize: 16 }}>📅 Prépa autour d'un jour fermé</strong>
+          <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '4px 0 10px' }}>Quand la veille d'une distribution est fermée, choisis quand on la prépare, et si le camion la prend avec celle du jour. Les dates s'affichent toutes seules d'après les fermetures (Horaires exceptionnels, juste dessous).</p>
+          {st === null ? <div>Chargement…</div> : st === false ? <div style={{ color: 'var(--danger)', fontWeight: 700 }}>⚠️ Réglage illisible. Recharge la page.</div> : (
+            <div className="stack" style={{ gap: 10 }}>
+              {!list.length && <div style={{ fontSize: 14, color: 'var(--ink-mute)' }}>Aucune date à régler.</div>}
+              {list.map(d => { const same = !!st.days[d], can = early(d), prep = kbPrepBefore(d), cam = !!st.camion[d], veille = addDays(d, -1); return (
+                <div key={d} style={{ border: '1px solid var(--line)', borderRadius: 12, padding: 10, background: '#fafaf9', color: '#111' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                    <b style={{ flex: 1, fontSize: 17 }}>Distribution du {L(d)}{d === t ? ' (aujourd\'hui)' : ''}</b>
+                    {same && !can && <button type="button" className="btn-secondary" disabled={busy} title="Retirer cette date" onClick={() => setMode(d, false)} style={{ fontSize: 13, padding: '4px 10px' }}>🗑</button>}
+                  </div>
+                  <div className="stack" style={{ gap: 6 }}>
+                    <button type="button" role="radio" aria-checked={!same} disabled={busy || !can} onClick={() => same && setMode(d, false)} style={opt(!same, !can)}><span>{!same ? '🔘' : '⚪'}</span><span>{can ? 'Préparée avant : ' + L(prep) : 'Préparée avant'}</span></button>
+                    <button type="button" role="radio" aria-checked={same} disabled={busy} onClick={() => !same && setMode(d, true)} style={opt(same, false)}><span>{same ? '🔘' : '⚪'}</span><span>Préparée le matin même</span></button>
+                    {!can && <div style={{ fontSize: 13, color: '#9a3412' }}>Pour la préparer avant, mets d'abord tous les lieux fermés le {L(veille)}, dans Horaires exceptionnels.</div>}
+                    {!same && can && (
+                      <button type="button" role="checkbox" aria-checked={cam} disabled={busy} onClick={() => setCam(d, !cam)} style={{ ...opt(cam, false), alignItems: 'flex-start', border: '2px solid ' + (cam ? '#5e35b1' : '#d6d3d1'), background: cam ? '#ede7f6' : '#fff', marginTop: 4 }}>
+                        <span style={{ fontSize: 20 }}>{cam ? '☑️' : '⬜'}</span>
+                        <span>🚚 Le {L(prep)}, le camion prend {isDistribDay(prep) ? 'la livraison du jour + ' : ''}celle du {L(d)}
+                          <span style={{ display: 'block', fontSize: 13, fontWeight: 500, marginTop: 2 }}>{cam ? 'Le chauffeur voit les deux dans ce qu\'il doit prendre.' : 'Pas coché : ce jour-là, le chauffeur voit seulement les commandes du jour.'}</span></span>
+                      </button>)}
+                    {same && <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>Ce matin-là, la Prépa et la MU travaillent sur la distribution du jour jusqu'à la clôture. Pas de rajout F&amp;L Rungis automatique.</div>}
+                  </div>
+                </div>); })}
+              <div style={{ fontSize: 14, fontWeight: 700 }}>Autre date préparée le matin même</div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input type="date" value={nd} min={t} onChange={e => setNd(e.target.value)} style={{ flex: 1, padding: '7px 8px', border: '1px solid var(--line)', borderRadius: 8, fontSize: 15 }} />
-                <button className="btn-primary" disabled={!/^\d{4}-\d{2}-\d{2}$/.test(nd)} onClick={() => { save({ ...days, [nd]: true }); setNd(''); }}>➕ Ajouter</button>
+                <button type="button" className="btn-primary" disabled={busy || !/^\d{4}-\d{2}-\d{2}$/.test(nd) || nd < t} onClick={() => { setMode(nd, true); setNd(''); }}>➕ Ajouter</button>
               </div>
             </div>
           )}
@@ -22057,7 +22092,7 @@
       try {
         if (!l || l.info || !l.site) return;
         const day = todayKey(), id = kbRgSafeId(l.id), site = kbRgSafeId(String(l.site).toUpperCase());
-        if (doc.status === 'ok') kbQrPut(day + '/loaded/' + site + '/' + id, { at: Date.now(), by: String(doc.by || '').slice(0, 60), label: String(l.label || '').slice(0, 120), n: (l.units || []).length, via: doc.via || 'bouton' }).catch(() => {});
+        if (doc.status === 'ok') kbQrPut(day + '/loaded/' + site + '/' + id, { at: Date.now(), by: String(doc.by || '').slice(0, 60), label: (String(l.label || '') + (l.kind === 'roll' && l.when > day ? ' (pour ' + kbDrvDayTxt(l.when) + ')' : '')).slice(0, 120), n: (l.units || []).length, via: doc.via || 'bouton' }).catch(() => {});
         else { kbQrPut(day + '/loaded/' + site + '/' + id, null).catch(() => {}); if (doc.status === '') kbQrPut(day + '/scans/' + id, null).catch(() => {}); }
       } catch (e) {}
     }
@@ -22820,7 +22855,7 @@
           if (geoFail.length) showToast('⚠️ Adresse non localisée : ' + geoFail.join(', ') + ' — corrige l\'adresse ou colle les coordonnées GPS');
           await storage.setDoc('app_config', 'lieux', { sites, depots, updatedBy: session.name, updatedAt: new Date().toISOString() }, { replace: true });
           const lx = kbLieuxMerge({ sites, depots });
-          setLieux(lx); setDirty(false); kbLieuxPublish(lx);
+          setLieux(lx); setDirty(false); kbLieuxPublish(lx); kbDrvAuxPublish(null); // V12.58
           showToast('✓ Lieux & horaires enregistrés — appliqués partout');
         } catch (e) { showToast('Erreur : ' + e.message); }
         finally { setSaving(false); }
@@ -23701,7 +23736,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         try {
           const v = { on: !!next.on, sites: next.sites, depart: next.depart, departVeille: next.departVeille || KB_TOUR_DEF.departVeille, debut: next.debut, marge: Number(next.marge) || 0, margeMu: next.margeMu != null && next.margeMu !== '' ? Number(next.margeMu) || 0 : 70, by: (session && session.name) || '—', at: Date.now() };
           await storage.setDoc('app_config', 'tournee_unique', v, { replace: true });
-          _kbTour = v; _kbTourAt = Date.now(); setC({ ...kbTourCfg() });
+          _kbTour = v; _kbTourAt = Date.now(); setC({ ...kbTourCfg() }); kbDrvAuxPublish(null); // V12.58
           try { window.dispatchEvent(new CustomEvent('kb:tour')); } catch (_) {}
           showToast(v.on ? '🚚 Tournée unique ACTIVÉE' : 'Tournée unique désactivée');
         } catch (e) { showToast('Erreur : ' + e.message); }
@@ -39773,7 +39808,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                    { code: 'ENTREPOT', ic: '🏢', name: ent.name, lat: ent.lat, lng: ent.lng, r: ent.r || 250, depot: true }];
       const shops = [];
       Object.keys(S).forEach(c => { const L = S[c]; if (!L.rungis) return; const days = L.days || [];
-        const forDay = L.rungis === 'midi' ? (days.includes(dow) ? day : null) : (days.includes(dowT) ? dayT : null);
+        const forDay = L.rungis === 'midi' ? (days.includes(dow) ? day : _kbCamion[dayT] && !kbIsSameDay(dayT) && kbPrepDayFor(dayT) === day && days.includes(dowT) ? dayT : null) : (days.includes(dowT) ? dayT : null);
         if (!forDay) return;
         const hrs = kbLieuHours(lieux, c, forDay);
         shops.push({ code: c, ic: '🏪', name: L.name || c, lat: L.lat, lng: L.lng, r: 200, when: L.rungis, forDay, open: hrs && hrs.start }); });
@@ -40935,9 +40970,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [picks, setPicks] = React.useState([]);
       React.useEffect(() => storage.subscribe('rungis_runs', a => setRuns(a || [])), []);
       React.useEffect(() => storage.subscribe('rungis_picks', a => setPicks(a || [])), []);
-      const from = addDays(todayKey(), -1), to = addDays(todayKey(), 1);
+      const from = addDays(todayKey(), -1), to = addDays(todayKey(), 1), far = addDays(todayKey(), 8);
+      const [gcfg, setGcfg] = React.useState(null); // V12.58
+      React.useEffect(() => kbDocSub('gps_config', 'main', d => setGcfg(d || {})), []);
+      const dLieux = React.useMemo(() => kbDrvLieux(gcfg), [gcfg]);
+      const gpsOn = !!(gcfg && gcfg.gpsOn === true);
+      React.useEffect(() => { if (gcfg && !gpsOn && view === 'gps') { kbGpsResumeClear(); setGpsInit(null); setView('home'); } }, [gcfg, gpsOn, view]);
       const pk = React.useMemo(() => { const m = {}; (picks || []).forEach(p => { m[p.id] = p; }); return m; }, [picks]);
-      const lines = React.useMemo(() => kbRungisDeliveryLines(enl.list, runs, from, to).filter(l => String(l.site || '').toUpperCase() !== 'PDP' && !(pk[l.id] && pk[l.id].status === 'hidden')), [enl.list, runs, from, to, pk]); // V11.67 — PDP = entrepôt
+      const lines = React.useMemo(() => kbRungisDeliveryLines(enl.list, runs, from, far).filter(l => (l.when <= to || kbDrvEve(l, dLieux) === todayKey()) && String(l.site || '').toUpperCase() !== 'PDP' && !(pk[l.id] && pk[l.id].status === 'hidden')), [enl.list, runs, from, to, pk, dLieux]); // V11.67 — PDP = entrepôt
       const livTodo = lines.filter(l => !l.info && !l.refused && !(pk[l.id] && pk[l.id].status)).length;
       const prenom = String(session.name || '').trim().split(/\s+/)[0] || 'toi';
       React.useEffect(() => { try { window.scrollTo({ top: 0 }); } catch (e) {} }, [view]);
@@ -40946,8 +40986,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (view === 'retours') return <div className="stack" style={{ marginTop: 10 }}><Back /><RungisRetoursView session={session} B={B} /></div>;
       if (view === 'epal') return <div className="stack" style={{ marginTop: 10 }}><Back /><RungisEpalView session={session} E={E} /></div>;
       if (view === 'sapins' && !kbSapOff(SAP.S)) return <div className="stack" style={{ marginTop: 10 }}><Back /><RungisSapinsView session={session} /></div>;
-      if (view === 'livraison') return <div className="stack" style={{ marginTop: 10 }}><Back /><RungisLivraisonView session={session} lines={lines} pk={pk} enl={enl} autoScan={autoScan} onGps={openGps} /></div>;
-      if (view === 'gps') return <KbTruckGps session={session} initTour={gpsInit} onClose={() => { kbGpsResumeClear(); setGpsInit(null); setView('home'); }} />; // V11.69 · V11.95 tournée « À livrer »
+      if (view === 'livraison') return <div className="stack" style={{ marginTop: 10 }}><Back /><RungisLivraisonView session={session} lines={lines} pk={pk} enl={enl} autoScan={autoScan} onGps={gpsOn ? openGps : null} /></div>;
+      if (view === 'gps' && gpsOn) return <KbTruckGps session={session} initTour={gpsInit} onClose={() => { kbGpsResumeClear(); setGpsInit(null); setView('home'); }} />; // V11.69 · V11.95 tournée « À livrer »
 
       const Tile = ({ ic, title, sub, n, color, onClick }) => (
         <button onClick={onClick} style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', textAlign: 'left', padding: '20px 16px', minHeight: 120, borderRadius: 20, cursor: 'pointer',
@@ -40970,10 +41010,11 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <span style={{ fontSize: 50, lineHeight: 1 }}>🔳</span>
             <span style={{ flex: 1, minWidth: 0 }}><span style={{ display: 'block', fontSize: 25, fontWeight: 800, lineHeight: 1.15 }}>Scanner une étiquette</span><span style={{ display: 'block', fontSize: 15, fontWeight: 600, opacity: .9, marginTop: 4 }}>Palette · roll · dolly : à prendre aujourd'hui ou pas, et où la mettre dans le camion</span></span>
           </button>
-          <button onClick={() => setView('gps')} style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', textAlign: 'left', padding: '18px 16px', minHeight: 104, borderRadius: 20, cursor: 'pointer', border: 'none', background: 'linear-gradient(135deg,#33b5ff,#1e88e5)', color: '#fff', boxShadow: '0 4px 14px rgba(30,136,229,.35)' }}>
+          {gpsOn && <button onClick={() => setView('gps')} style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%', textAlign: 'left', padding: '18px 16px', minHeight: 104, borderRadius: 20, cursor: 'pointer', border: 'none', background: 'linear-gradient(135deg,#33b5ff,#1e88e5)', color: '#fff', boxShadow: '0 4px 14px rgba(30,136,229,.35)' }}>
             <span style={{ fontSize: 50, lineHeight: 1 }}>🧭</span>
             <span style={{ flex: 1, minWidth: 0 }}><span style={{ display: 'block', fontSize: 25, fontWeight: 800, lineHeight: 1.15 }}>GPS</span><span style={{ display: 'block', fontSize: 15, fontWeight: 600, opacity: .95, marginTop: 4 }}>Tournée du bureau · 🔓 urgence : tes lieux + meilleur itinéraire</span></span>
-          </button>
+          </button>}
+          <KbDrvDoubleCard dbl={kbDrvDouble(lines, dLieux)} lines={lines} />
           <Tile ic="📦" title="À livrer aux boutiques" sub="À prendre à PDP : palettes validées + rolls Kelbongoo" n={enl.raw === undefined ? null : livTodo} color="#1565c0" onClick={() => setView('livraison')} />
           <Tile ic="↩️" title="Retours PDP" sub="🔢 Compter en boutique · 🔍 vérifier · 🏭 déposer à PDP" n={B.ready ? kbDrvTodoCount(B) : null} color="#e65100" onClick={() => setView('retours')} />
           <Tile ic="🟫" title="Retour palettes EPAL" sub="Compter les palettes vides récupérées en boutique" n={E.raw === undefined ? null : E.dueTotal} color="#5d4037" onClick={() => setView('epal')} />
@@ -42468,7 +42509,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         <div className="card" style={{ padding: '12px 14px', borderLeft: '4px solid #8e7cc3' }}>
           <h3 style={{ margin: 0, fontSize: 17 }}>⚙️ Réglages GPS chauffeur</h3>
           {!isAdmin ? <div style={{ fontSize: 14, color: 'var(--ink-soft)', marginTop: 6 }}>Réservé au master.</div> : cfg === undefined ? <div style={{ fontSize: 13, marginTop: 6 }}>Chargement…</div> : <>
-            <div style={{ fontSize: 15, fontWeight: 700, marginTop: 8 }}>🚦 Clé TomTom (trafic en direct, satellite)</div>
+            {(() => { const on = !!(cfg && cfg.gpsOn === true); return ( /* V12.58 */
+              <button type="button" role="switch" aria-checked={on} onClick={() => save({ gpsOn: !on, gpsOnAt: new Date().toISOString() }, on ? '🧭 GPS du chauffeur désactivé' : '🧭 GPS du chauffeur activé')}
+                style={{ display: 'flex', alignItems: 'center', gap: 12, width: '100%', textAlign: 'left', marginTop: 10, padding: '12px 14px', borderRadius: 12, cursor: 'pointer', border: '2px solid ' + (on ? '#2e7d32' : '#90a4ae'), background: on ? '#e8f5e9' : '#eceff1', color: '#111' }}>
+                <span style={{ flex: '0 0 52px', height: 30, borderRadius: 15, background: on ? '#2e7d32' : '#90a4ae', position: 'relative' }}><span style={{ position: 'absolute', top: 3, left: on ? 25 : 3, width: 24, height: 24, borderRadius: 12, background: '#fff' }} /></span>
+                <span><b style={{ display: 'block', fontSize: 17 }}>🧭 GPS du chauffeur : {on ? 'activé' : 'désactivé'}</b>
+                  <span style={{ fontSize: 13 }}>{on ? 'Touche pour le retirer de son écran.' : 'Caché sur son écran. L\'ordre de livraison, les heures et la feuille de route WhatsApp restent. Sa position en direct n\'est plus partagée.'}</span></span>
+              </button>); })()}
+            <div style={{ fontSize: 15, fontWeight: 700, marginTop: 14 }}>🚦 Clé TomTom (trafic en direct, satellite)</div>
             <div style={{ fontSize: 14, marginTop: 2, color: cfg && cfg.tomtomKey ? '#2e7d32' : 'var(--ink-soft)', fontWeight: 600 }}>{cfg && cfg.tomtomKey ? `✓ Clé enregistrée${cfg.keyAt ? ' le ' + formatDateShort(String(cfg.keyAt).slice(0, 10)) + ' à ' + kbHM(cfg.keyAt) : ''} (pas réaffichée, par sécurité)` : '✗ Pas de clé : itinéraire OpenStreetMap, sans bouchons'}</div>
             <div style={row}><input type="password" autoComplete="off" value={key} onChange={e => setKey(e.target.value)} placeholder={cfg && cfg.tomtomKey ? 'Coller une nouvelle clé' : 'Coller la clé TomTom'} style={{ flex: 1, minWidth: 180, padding: '10px 12px', borderRadius: 8, border: '1px solid var(--line)', fontSize: 15 }} />
               <button type="button" className="btn-primary" disabled={!key.trim()} onClick={saveKey}>Enregistrer</button>
@@ -42502,7 +42550,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       React.useEffect(() => {
         if (!isAdmin || cfg === undefined) return;
         kbLieuxLoad().then(lx => { const lite = kbGpsLieuxLite(lx); if (!lite) return;
-          if (JSON.stringify(lite) !== JSON.stringify((cfg && cfg.lieux) || null)) storage.setDoc('gps_config', 'main', { lieux: lite, lieuxAt: new Date().toISOString() }).catch(() => {}); }).catch(() => {});
+          if (JSON.stringify(lite) !== JSON.stringify((cfg && cfg.lieux) || null)) storage.setDoc('gps_config', 'main', { lieux: lite, lieuxAt: new Date().toISOString() }).catch(() => {}); return kbTourLoad().then(() => kbDrvAuxPublish(cfg || {})); }).catch(() => {});
       }, [cfg === undefined, isAdmin]);
       const rows = (live || []).filter(d => d && d.lat != null && d.at && now - Date.parse(d.at) < 12 * 3600000).sort((a, b) => String(b.at).localeCompare(String(a.at)));
       React.useEffect(() => {
@@ -43032,8 +43080,51 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         body: `D'après la tournée du jour et le ${d.traffic ? 'trafic' : 'temps de trajet estimé'}, ${d.by || 'le chauffeur'} va arriver à ${h} à ${lieu || d.site} (${d.site}) et risque de décharger seul : personne sur place avant ${hf}.\n\n— Appli Kelbongoo · chauffeur Rungis` };
     }
     const KB_DRV_ENDS = [{ k: 'none', l: 'Pas d\'arrivée' }, { k: 'start', l: '🔁 Retour au départ' }, { k: 'ENTREPOT', l: '🏢 Entrepôt PDP' }, { k: 'RUNGIS', l: '🏭 Rungis' }];
+    function kbDrvTruckSite(lieux, site) {
+      const L = lieux && lieux.sites && lieux.sites[site], T = (lieux && Array.isArray(lieux.tourSites) && lieux.tourSites.length) ? lieux.tourSites : kbTourCfg().sites;
+      return !!(L && L.rungis) || T.includes(site);
+    }
+    // Distribution préparée plus tôt ET case « le camion prend les deux » cochée → jour où le camion prend ses rolls ; '' = cas normal
+    const kbDrvAv = (lieux, d) => ((lieux && Array.isArray(lieux.avance)) ? lieux.avance : []).find(x => x && x.day === d) || null;
+    function kbDrvEve(l, lieux) {
+      if (!l || l.kind !== 'roll' || !l.when || !kbDrvTruckSite(lieux, l.site)) return '';
+      const a = kbDrvAv(lieux, l.when); return (a && a.prep) || '';
+    }
+    // Deux distributions aujourd'hui ? → { day: la suivante, today: distribution aujourd'hui aussi ?, ls: ses rolls déjà annoncés }
+    function kbDrvDouble(lines, lieux) {
+      const t = todayKey(), a = ((lieux && lieux.avance) || []).find(x => x && x.prep === t && x.day > t);
+      return a ? { day: a.day, today: isDistribDay(t), ls: (lines || []).filter(l => l.when === a.day && kbDrvEve(l, lieux) === t) } : null;
+    }
+    const kbDrvDayTxt = d => new Date(d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric' });
+    function KbDrvDoubleCard({ dbl, lines }) {
+      if (!dbl) return null;
+      const sup = a => { const u = a.flatMap(l => l.units || []), r = u.filter(x => x === 'Roll').length, d = u.length - r; return [r ? r + ' roll' + (r > 1 ? 's' : '') : '', d ? d + (d > 1 ? ' dollies' : ' dolly') : ''].filter(Boolean).join(' + '); };
+      const t = todayKey(), now = (lines || []).filter(l => l.kind === 'roll' && l.when === t), ok = dbl.ls.length > 0;
+      const Row = ({ d, ls, wait }) => <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, padding: '6px 0', borderTop: '1px solid #d1c4e9', fontSize: 17 }}>
+        <b style={{ flex: 1, textTransform: 'capitalize' }}>{kbDrvDayTxt(d)}</b>
+        <span style={{ fontWeight: 800, textAlign: 'right', color: ls.length ? '#2e7d32' : '#e65100' }}>{ls.length ? sup(ls) + ' · ' + [...new Set(ls.map(l => l.site))].sort().join(', ') : wait}</span></div>;
+      return (
+        <div style={{ border: '4px solid #5e35b1', borderRadius: 18, background: '#ede7f6', color: '#111', padding: '12px 14px' }}>
+          <div style={{ fontSize: 22, fontWeight: 900, color: '#4527a0' }}>🎄 {dbl.today ? '2 distributions à prendre en une fois' : 'À prendre aujourd\'hui pour ' + kbDrvDayTxt(dbl.day)}</div>
+          <div style={{ fontSize: 15, fontWeight: 600, margin: '2px 0 8px' }}>C'est fermé demain : les rolls de {kbDrvDayTxt(dbl.day)} partent aussi aujourd'hui.</div>
+          {dbl.today && <Row d={t} ls={now} wait="pas de rolls annoncés" />}
+          <Row d={dbl.day} ls={dbl.ls} wait="⏳ pas encore prêts" />
+          {!ok && <div style={{ fontSize: 16, fontWeight: 800, color: '#e65100', marginTop: 6 }}>Attends-les avant de partir. Ils s'affichent ici dès que la prépa les annonce.</div>}
+        </div>);
+    }
+    // Copie pour le chauffeur : distributions prises en avance + lieux du camion (tableaux : remplacés en entier à chaque écriture)
+    function kbDrvAvance() { const t = addDays(todayKey(), -7); return Object.keys(_kbCamion).filter(d => _kbCamion[d] && d >= t && !kbIsSameDay(d) && kbPrepDayFor(d) < addDays(d, -1)).sort().map(d => ({ day: d, prep: kbPrepDayFor(d) })); }
+    async function kbDrvAuxPublish(cfg) {
+      await Promise.all([kbSameDayLoad(), kbTourLoad()]); if (!_kbSameDayOk) return false; // réglage illisible : on ne remplace pas la copie
+      const a = { avance: kbDrvAvance(), tourSites: kbTourCfg().sites.slice() }, c = cfg || {}, k = x => JSON.stringify((x || []).map(y => y.day + y.prep));
+      if (cfg && k(c.avance) === k(a.avance) && Array.isArray(c.avance) && JSON.stringify(c.tourSites || null) === JSON.stringify(a.tourSites)) return true;
+      try { await storage.setDoc('gps_config', 'main', a); return true; } catch (e) { console.warn('copie chauffeur', e); return false; }
+    }
+    const kbDrvLieux = g => { const L = (g && g.lieux) || kbLieuxCached() || null; return g && (g.avance || g.tourSites) ? { ...(L || {}), avance: g.avance, tourSites: g.tourSites } : L; };
     // Jour où la ligne doit être PRISE à l'entrepôt : enlèvement = jour validé par Rungis ; rolls = veille pour les boutiques livrées la veille
     function kbDrvPickDay(l, lieux) {
+      const eve = kbDrvEve(l, lieux); if (eve && todayKey() < l.when) return eve; // V12.58
+      if (l && l.kind === 'roll' && !kbIsSameDay(l.when) && kbPrepDayFor(l.when) < addDays(l.when, -1)) return l.when; // préparée avant, case pas cochée : prise le jour de la distribution
       if (l && l.kind === 'roll') { const L = lieux && lieux.sites && lieux.sites[l.site]; return L && L.rungis === 'veille' ? kbPrepDayFor(l.when) : l.when; }
       return (l && l.when) || '';
     }
@@ -43135,7 +43226,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       if (pd > today) return { ...base, k: 'future', ok: false, t: '⏳ NON · prévu ' + kbRgDayLbl(pd), s: 'Validé par Rungis pour ' + kbRgDayLbl(pd) + ' : ne le prends pas aujourd\'hui.' };
       const late = pd < today;
       const lateTxt = late ? '⚠️ En attente de récupération depuis ' + kbRgDayLbl(pd) + ' (pas pris ' + kbRgDayLbl(pd) + ')' : '';
-      if (on) return { ...base, k: late ? 'late' : 'today', ok: true, t: late ? '✅ OUI · à prendre aujourd\'hui' : '✅ OUI · à prendre aujourd\'hui', s: lateTxt };
+      if (on) return { ...base, k: late ? 'late' : 'today', ok: true, t: late ? '✅ OUI · à prendre aujourd\'hui' : '✅ OUI · à prendre aujourd\'hui', s: lateTxt || (l.when > today && l.kind === 'roll' && kbDrvEve(l, lieux) ? '🎄 Pour la distribution de ' + kbDrvDayTxt(l.when) : '') };
       if (late && det != null && det <= KB_DRV_DETOUR_MIN) return { ...base, k: 'lateDetour', ok: true, t: '✅ OUI · à prendre aujourd\'hui (détour +' + det + ' min)', s: lateTxt + ' · ' + l.site + ' n\'est pas sur ta tournée : il sera ajouté.' };
       if (late) return { ...base, k: 'lateFar', ok: false, t: '🚫 NON · ' + l.site + ' n\'est pas sur ta tournée', s: lateTxt + (det != null ? ' · détour trop long (+' + det + ' min).' : '.') + ' Préviens le bureau.' };
       return { ...base, k: 'offTour', ok: false, t: '⚠️ ' + l.site + ' n\'est pas dans ta tournée', s: 'C\'est à prendre aujourd\'hui. Tu livres ' + l.site + ' ?' };
@@ -43181,7 +43272,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           border: '3px solid ' + (on ? '#1565c0' : 'var(--line)'), background: on ? '#e3f2fd' : 'var(--bg-card)', color: 'inherit', textAlign: 'left' }}>
           {on ? '☑️' : '⬜'} {code}{on ? <b style={{ marginLeft: 6, fontSize: 14, color: '#1565c0' }}>#{cur.indexOf(code) + 1}</b> : null}{sub ? <span style={{ display: 'block', fontSize: 12, fontWeight: 700, color: warn ? '#e65100' : 'var(--ink-soft)' }}>{sub}</span> : null}
         </button>); };
-      const gpsBtn = plan && plan.order.length > 0 && <button type="button" onClick={() => onGps(plan)} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, width: '100%', minHeight: 66, marginTop: 10, borderRadius: 16, border: 'none', background: 'linear-gradient(135deg,#33b5ff,#1e88e5)', color: '#fff', fontSize: 21, fontWeight: 900, cursor: 'pointer' }}>🧭 Lancer le GPS sur cette tournée</button>;
+      const gpsBtn = onGps && plan && plan.order.length > 0 && <button type="button" onClick={() => onGps(plan)} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, width: '100%', minHeight: 66, marginTop: 10, borderRadius: 16, border: 'none', background: 'linear-gradient(135deg,#33b5ff,#1e88e5)', color: '#fff', fontSize: 21, fontWeight: 900, cursor: 'pointer' }}>🧭 Lancer le GPS sur cette tournée</button>;
       if (edit) return (
         <div style={{ border: '3px solid #e65100', borderRadius: 18, padding: '12px 14px', background: 'var(--bg-card)' }}>
           <div style={{ fontSize: 22, fontWeight: 900 }}>{hasB ? '🔓 Urgence : choisis tes lieux' : '🗺️ Où livres-tu aujourd\'hui ?'}</div>
@@ -43239,7 +43330,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [gtour, setGtour] = React.useState(null);
       React.useEffect(() => kbDocSub('gps_config', 'main', d => setGcfg(d || {})), []);
       React.useEffect(() => kbDocSub('gps_tour', today, d => setGtour(d)), [today]);
-      const lieux = React.useMemo(() => (gcfg && gcfg.lieux) || kbLieuxCached() || null, [gcfg]);
+      const lieux = React.useMemo(() => kbDrvLieux(gcfg), [gcfg]); // V12.58
+      const dbl = kbDrvDouble(lines, lieux);
       const places = React.useMemo(() => kbGpsPlaces(lieux), [lieux]);
       // V11.95 — tournée : celle du bureau par défaut ; 🔓 urgence = lieux choisis par le chauffeur (partagé avec le GPS)
       const [dtour, setDtourS] = useKbDrvTour(today);
@@ -43435,7 +43527,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div style={{ padding: '6px 12px' }}>{rs.map(r => r.us.map(u => (
                   <div key={r.l.id + '_' + u.k} style={{ display: 'flex', gap: 8, alignItems: 'baseline', padding: '3px 0', opacity: u.ok ? 0.55 : 1 }}>
                     <span style={{ fontSize: 20 }}>{u.ok ? '✅' : '⬜'}</span>
-                    <span style={{ fontSize: 17, fontWeight: u.ok ? 600 : 800, textDecoration: u.ok ? 'line-through' : 'none' }}>{u.name} <span style={{ fontSize: 14, fontWeight: 600, color: '#607d8b' }}>· {r.l.label}</span></span>
+                    <span style={{ fontSize: 17, fontWeight: u.ok ? 600 : 800, textDecoration: u.ok ? 'line-through' : 'none' }}>{u.name} <span style={{ fontSize: 14, fontWeight: 600, color: '#607d8b' }}>· {r.l.label}{dbl && r.l.kind === 'roll' && r.l.when > today ? ' · 🎄 ' + kbDrvDayTxt(r.l.when) : ''}</span></span>
                   </div>)))}</div>
               </div>); })}
           </div>
@@ -43454,7 +43546,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <h1 style={{ margin: 0, fontSize: 28 }}>📦 À livrer aux boutiques</h1>
             <div style={{ fontSize: 16, color: 'var(--ink-soft)', marginTop: 4 }}>Scanne l'étiquette QR de chaque palette / roll / dolly : l'appli te dit si tu la prends aujourd'hui et où la mettre dans le camion. Ou touche <b style={{ color: '#2e7d32' }}>✅ Pris</b>. <b style={{ color: '#c62828' }}>❌ Pas pris</b> = une alerte part au bureau.</div>
           </div>
-          <KbDrvTourCard cands={cands} places={places} bureau={bureau} tour={dtour} setTour={setDtour} plan={plan} planErr={planErr} busy={planBusy} recalc={() => setPlanTick(x => x + 1)} onGps={pl => onGps && onGps(pl)}
+          <KbDrvDoubleCard dbl={dbl} lines={lines} />
+          <KbDrvTourCard cands={cands} places={places} bureau={bureau} tour={dtour} setTour={setDtour} plan={plan} planErr={planErr} busy={planBusy} recalc={() => setPlanTick(x => x + 1)} onGps={onGps ? (pl => onGps(pl)) : null}
             who={session && session.name} />
           {/* V12.52 — à prendre aujourd'hui mais lieu absent de la tournée : on le dit AVANT le scan */}
           {canWrite && offToday.length > 0 && (
@@ -43548,6 +43641,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                           {l.fast && <div style={{ display: 'inline-block', background: '#c62828', color: '#fff', borderRadius: 8, padding: '2px 10px', fontSize: 14, fontWeight: 800, marginBottom: 4 }}>⚡ FAST DELIVERY — à prendre aujourd'hui</div>}
                           {sites && !st && !l.info && (() => { const v = verdictOf(l); const c = v.ok ? (v.k === 'today' ? '#2e7d32' : '#e65100') : v.k === 'future' ? '#1565c0' : '#c62828';
                             return <div style={{ background: c, color: '#fff', borderRadius: 8, padding: '3px 10px', fontSize: 14, fontWeight: 800, marginBottom: 4 }}>{v.t}{v.s && v.k !== 'today' ? <span style={{ display: 'block', fontSize: 12, fontWeight: 600 }}>{v.s}</span> : null}</div>; })()}
+                          {dbl && l.kind === 'roll' && l.when >= today && <div style={{ display: 'inline-block', background: l.when > today ? '#5e35b1' : '#37474f', color: '#fff', borderRadius: 8, padding: '2px 10px', fontSize: 15, fontWeight: 800, marginBottom: 4 }}>{l.when > today ? '🎄 ' : ''}Pour {kbDrvDayTxt(l.when)}</div>}
                           <div style={{ fontSize: 21, fontWeight: 700, lineHeight: 1.2 }}>{l.label}</div>
                           {l.sub && <div style={{ fontSize: 15, color: 'var(--ink-soft)', marginTop: 2 }}>{l.sub}</div>}
                           {l.note && <div style={{ fontSize: 15, color: '#8d6e00', marginTop: 2 }}>ℹ️ {l.note}</div>}
@@ -43586,13 +43680,14 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           {loadAsk && (
             <div className="fs-overlay" onClick={() => setLoadAsk(false)}>
               <div className="fs-card" style={{ maxWidth: 480, textAlign: 'left' }} onClick={e => e.stopPropagation()}>
+                {dbl && !dbl.ls.length && <div style={{ background: '#5e35b1', color: '#fff', borderRadius: 12, padding: '10px 12px', fontSize: 18, fontWeight: 800, marginBottom: 10 }}>🎄 Les rolls de {kbDrvDayTxt(dbl.day)} ne sont pas encore prêts. Attends-les : c'est fermé demain.</div>}
                 {leftToday.length ? <>
                   <div style={{ fontSize: 24, fontWeight: 900, color: '#e65100' }}>⚠️ Il reste {leftToday.length} chose{leftToday.length > 1 ? 's' : ''} à récupérer</div>
                   <div style={{ fontSize: 15, marginTop: 4 }}>Validées pour aujourd'hui sur ta tournée, pas encore chargées :</div>
                   {[...new Set(leftToday.map(x => x.l.site))].sort((a, b) => posOf(a) - posOf(b)).map(site => (
                     <div key={site} style={{ marginTop: 10, border: '2px solid ' + (SITE_NAMES[site] ? kbSiteColor(site) : '#607d8b'), borderRadius: 12, padding: '8px 10px' }}>
                       <div style={{ fontSize: 19, fontWeight: 900 }}>📍 {site} <span style={{ fontSize: 14, fontWeight: 600, color: 'var(--ink-soft)' }}>{siteLabel(site) !== site ? siteLabel(site) : ''}</span></div>
-                      {leftToday.filter(x => x.l.site === site).map(x => <div key={x.l.id} style={{ fontSize: 16, fontWeight: 700, marginTop: 4 }}>• {x.l.label}{x.v.k === 'late' || x.v.k === 'lateDetour' ? <span style={{ color: '#e65100' }}> · en attente depuis {kbRgDayLbl(x.v.pd)}</span> : null}{x.l.sub ? <span style={{ display: 'block', fontSize: 13, fontWeight: 500, color: 'var(--ink-soft)' }}>{x.l.sub}</span> : null}</div>)}
+                      {leftToday.filter(x => x.l.site === site).map(x => <div key={x.l.id} style={{ fontSize: 16, fontWeight: 700, marginTop: 4 }}>• {x.l.label}{dbl && x.l.kind === 'roll' && x.l.when > today ? ' · 🎄 ' + kbDrvDayTxt(x.l.when) : ''}{x.v.k === 'late' || x.v.k === 'lateDetour' ? <span style={{ color: '#e65100' }}> · en attente depuis {kbRgDayLbl(x.v.pd)}</span> : null}{x.l.sub ? <span style={{ display: 'block', fontSize: 13, fontWeight: 500, color: 'var(--ink-soft)' }}>{x.l.sub}</span> : null}</div>)}
                     </div>))}
                   <div style={{ fontSize: 14, marginTop: 10 }}>Tout se prend à l'entrepôt PDP. Si tu ne peux pas, utilise ❌ Pas pris sur la ligne (le bureau est prévenu).</div>
                   <button onClick={() => setLoadAsk(false)} style={{ width: '100%', minHeight: 62, marginTop: 12, borderRadius: 14, border: 'none', background: '#1565c0', color: '#fff', fontSize: 20, fontWeight: 900, cursor: 'pointer' }}>↩️ Je retourne charger</button>
@@ -44123,18 +44218,20 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       React.useEffect(() => storage.subscribe('rungis_picks', a => setPicks(a || [])), []);
       const isAdmin = !!(window.__kbClaims && window.__kbClaims.admin === true);
       const pk = React.useMemo(() => { const m = {}; (picks || []).forEach(p => { m[p.id] = p; }); return m; }, [picks]);
+      const [, setSd] = React.useState(0); React.useEffect(() => { Promise.all([kbSameDayLoad(), kbLieuxLoad().catch(() => {})]).then(() => setSd(1)); }, []); // V12.58
       const today = todayKey();
       const all = React.useMemo(() => kbRungisDeliveryLines(enl.list, runs, addDays(today, -7), addDays(today, 30)).filter(l => !(pk[l.id] && pk[l.id].status === 'hidden')), [enl.list, runs, today, pk]);
       const pending = enl.list.filter(r => r.status === 'envoye' || r.status === 'attente-23h59');
+      const pickOf = l => (l.when > today && kbDrvEve(l, { ...(kbLieuxCached() || {}), avance: kbDrvAvance() })) || l.when; // V12.58 — préparée avant + case camion : pris plus tôt
       const hide = async (l) => {
         if (!confirm(`Supprimer cette ligne ?\n\n${l.site} · ${l.label}\n\nElle disparaît aussi de l'écran du chauffeur.`)) return;
         try { await storage.setDoc('rungis_picks', l.id, { id: l.id, kind: l.kind, ref: l.id, site: l.site, label: l.label, day: l.when, status: 'hidden', by: 'master', at: new Date().toISOString(), motif: '', note: '', alertOk: false }); showToast('🗑️ Ligne supprimée'); }
         catch (e) { showToast('Erreur : ' + e.message); }
       };
       const groups = [
-        { k: 'today', t: "📅 À prendre aujourd'hui", c: '#1565c0', f: l => l.when === today },
-        { k: 'next', t: '🔜 À venir', c: '#2e7d32', f: l => l.when > today },
-        { k: 'past', t: '✔️ Passés (7 jours)', c: '#607d8b', f: l => l.when < today },
+        { k: 'today', t: "📅 À prendre aujourd'hui", c: '#1565c0', f: l => pickOf(l) === today },
+        { k: 'next', t: '🔜 À venir', c: '#2e7d32', f: l => pickOf(l) > today },
+        { k: 'past', t: '✔️ Passés (7 jours)', c: '#607d8b', f: l => pickOf(l) < today },
       ];
       const stateOf = (l) => {
         if (l.info) return ['🥬 dans les rolls Kelbongoo', 'var(--ink-mute)'];
@@ -44162,7 +44259,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <tr key={l.id} style={{ borderTop: '1px solid var(--line)' }}>
               <td style={{ padding: 12, whiteSpace: 'nowrap' }}><span style={{ display: 'inline-block', background: SITE_NAMES[l.site] ? kbSiteColor(l.site) : '#607d8b', color: '#fff', borderRadius: 8, padding: '4px 12px', fontSize: 19, fontWeight: 700 }}>{l.site}</span><div style={{ fontSize: 12, color: 'var(--ink-mute)', marginTop: 3 }}>{siteLabel(l.site) !== l.site ? siteLabel(l.site) : (KB_ENL_STORE_LONG[l.site] || '')}</div></td>
               <td style={{ padding: 12 }}><div style={{ display: 'flex', gap: 10, alignItems: 'center' }}><KbPhoto src={l.photo} href={l.photoHref} size={64} /><div>{l.fast && <div style={{ display: 'inline-block', background: '#c62828', color: '#fff', borderRadius: 6, padding: '1px 8px', fontSize: 12, fontWeight: 800 }}>⚡ FAST · {l.fast.ini}</div>}<div style={{ fontSize: 17, fontWeight: 700 }}>{l.label}</div>{l.sub && <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>{l.sub}</div>}{l.note && <div style={{ fontSize: 13, color: '#8d6e00' }}>ℹ️ {l.note}</div>}<KbBlListBtn lines={l.lines} /></div></div></td>
-              <td style={{ padding: 12, fontSize: 15, fontWeight: 700, whiteSpace: 'nowrap' }}>{kbRgDayLbl(l.when)}</td>
+              <td style={{ padding: 12, fontSize: 15, fontWeight: 700, whiteSpace: 'nowrap' }}>{kbRgDayLbl(pickOf(l))}</td>
               <td style={{ padding: 12, fontSize: 15, fontWeight: 700, whiteSpace: 'nowrap', color: '#1565c0' }}>{kbRgDayLbl(l.liv)}</td>
               <td style={{ padding: 12, fontSize: 14, fontWeight: 700, color: c }}>{st}</td>
               {isAdmin && <td style={{ padding: 12, textAlign: 'right' }}><button className="btn-ghost" title="Supprimer cette ligne (master)" onClick={() => hide(l)} style={{ fontSize: 18 }}>🗑️</button></td>}
