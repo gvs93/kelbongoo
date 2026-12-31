@@ -830,7 +830,11 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.60';
+    const APP_VERSION = 'V12.61';
+    // V12.61 — (31/12/2026) 🥕 MU : COMMANDES CHARGÉES AVANT 10H = estimation sur ces commandes + % (défaut 15 %, demande Henry).
+    //   Avant : estimation de la feuille F&L, même si un chargement plus récent était dans l'appli (31/12 : 430 à faire affichés au lieu de 852, puis 1 058 à 10h).
+    //   Chargement d'un jour AVANT la MU : utilisé seulement s'il dépasse l'estimation de la feuille. Chargement final de 10h → MU exacte, inchangé.
+    //   Réglage : Master › Horaires de prépa › « MU avant 10h » (app_config/mu_regles.pct).
     // V12.60 — (31/12/2026) 🥕 Master › Aujourd'hui : avancée MU sur les VRAIES commandes dès le chargement de 10h (+ stock PDP corrigé).
     //   Avant : toujours l'estimation du matin → 31/12 : « 94 %, 376/400 » alors que l'écran MU était à 68 %, 692/1013.
     // V12.59 — (31/12/2026) FUSION : V12.58 (prépa autour d'un jour fermé, camion 2 distributions, GPS désactivable) + V12.56 (navettes ROB 7h, règles DLC réglables), jamais publiée jusqu'ici.
@@ -17817,6 +17821,26 @@
       return (ad && ad > dateKey && !kbAllClosed(ad)) ? ad : kbNextOpenDay(dateKey); // V11.26 — le jour même est géré par useMuWorkDay (cible explicite)
     }
     function muSheetStock(flIdx){ const stock={}; Object.entries(flIdx||{}).forEach(([k,v])=>{ if(v.stockMu!=null) stock[k]=Math.max(0,Math.round(v.stockMu)); }); return stock; }
+    // V12.61 — % ajouté aux commandes chargées avant la clôture des ventes (10h)
+    const KB_MU_PCT_DEF = 15;
+    const kbMuPctNorm = v => { const n = Number(v); return v == null || v === '' || isNaN(n) ? KB_MU_PCT_DEF : Math.max(0, Math.min(100, Math.round(n))); };
+    function useMuPct(){
+      const [p,setP] = React.useState(null);
+      React.useEffect(()=>{ const u = kbDocSub('app_config','mu_regles', d=>setP(kbMuPctNorm(d && d.pct))); return ()=>{ u && u(); }; },[]);
+      return p;
+    }
+    // commandes partielles + % → { map, n, at, pct } ; null si rien de chargé, chargement final, ou chargement ancien plus petit que la feuille
+    function kbMuPartial(d, day, dateKey, flIdx, keys, pct){
+      if(pct==null || !d || !(d.orders||[]).length || !flIdx || !Object.keys(flIdx).length || kbOrdersFinal(day, d)) return null;
+      const ex = muExactFromLines(muLinesFromOrders(d.orders), flIdx); if(!ex.matched) return null;
+      const map = {}; Object.entries(ex.exact).forEach(([k,v])=>{ map[k] = Math.round((Number(v)||0)*(1+pct/100)); });
+      const at = Math.max(new Date(d.uploadedAt||0).getTime()||0, new Date(d.psLoadedAt||0).getTime()||0);
+      if(at < new Date(dateKey+'T00:00:00').getTime()){
+        const sum = f => (keys||[]).reduce((t,k)=>t+(Number(f(k))||0),0);
+        if(sum(k=>map[k]) <= sum(k=>flIdx[k] && flIdx[k].est)) return null;
+      }
+      return { map, n: d.orders.length, at, pct };
+    }
     async function muComputeStartStock(dateKey, flIdx, snapToday){
       // V9.63 — « Reprendre le stock du Sheet » : la colonne STOCK MU fait foi pour ce jour (puis le calcul repart de là)
       if(snapToday && snapToday.startFromSheet) return { stock: muSheetStock(flIdx), source:'sheet', fromDate:null, forced:true, forcedBy: snapToday.startFromSheet.by||'', forcedAt: snapToday.startFromSheet.at||0 };
@@ -17937,6 +17961,8 @@
         storage.setDoc('mu_'+dateKey, MU_REEL_DOC, { exactJson: json, exactFor: nextDay, exactSource:'auto', exactFile:`commandes de l’appli : ancien site ${nOld}${nPs ? ' + nouveau site '+nPs : ' · nouveau site : pas encore chargé'}`, exactAt: Date.now(), exactBy:'auto', exactLines: res.matched, exactUnmatched: res.unmatched, exactRedirected: res.redirected || {} }).catch(()=>{});
       },[ready, nextOrders, flIdx, snapToday && snapToday.exactJson, snapToday && snapToday.exactSource, snapToday && snapToday.exactAt, dateKey, nextDay]);
       const exact = (snapToday && snapToday.exactFor && snapToday.exactFor!==nextDay) ? null : muExactOf(snapToday); // V11.26 — commandes exactes d'un autre jour ignorées
+      const muPct = useMuPct(); // V12.61
+      const part = React.useMemo(()=> tourAdv ? null : kbMuPartial(nextOrders, nextDay, dateKey, flIdx, (items||[]).map(it=>muKey(muName(it))), muPct), [tourAdv, nextOrders, nextDay, dateKey, flIdx, items, muPct]);
       const rows = React.useMemo(()=>{
         const out = [];
         (items||[]).forEach(it=>{
@@ -17945,6 +17971,7 @@
           // Estimation = commandes notées à 6h + 15-20 % (colonne ESTIMATION MU) ; repli : ventes du jour.
           const estim = (tourAdv && liveEst) ? Math.max(0, liveEst.map[k]||0) // V11.44 — commandes du samedi lues + %
             : (tourAdv && histEst && histEst.n) ? Math.max(0, histEst.map[k]||0) // V11.44 — repli : 4 derniers samedis
+            : part ? Math.max(0, part.map[k]||0) // V12.61 — commandes déjà chargées + %
             : (fl && fl.est!=null) ? Math.max(0,Math.round(fl.est))
             : (muEst(it)>0 ? Math.max(0,Math.round(muEst(it))) : ((fl && fl.ventes!=null) ? Math.max(0,Math.round(fl.ventes)) : 0));
           const commandes = exact ? Math.max(0, Math.round(Number(exact[k])||0)) : estim;
@@ -17956,7 +17983,7 @@
             aFaire: Math.max(0, commandes - stock), reste: stock + fait - commandes });
         });
         return out;
-      },[items, flIdx, start, snapToday, faitToday, tourAdv, histEst, liveEst]);
+      },[items, flIdx, start, snapToday, faitToday, tourAdv, histEst, liveEst, part]);
       const byKey = React.useMemo(()=>{ const m={}; rows.forEach(r=>{ m[r.key]=r; }); return m; },[rows]);
       // Photo du jour (stock auto + commandes ESTIMÉES ; les exactes sont dans exactJson) → report du lendemain
       const lastSaved = React.useRef('');
@@ -17974,7 +18001,7 @@
       const setOverride = (k, v, by) => storage.setDoc('mu_'+dateKey, MU_REEL_DOC, { overrides:{ [k]: v }, overriddenBy:{ [k]: v==null?null:{ by:by||'—', at:Date.now() } } });
       const cmdInfo = exact
         ? { exact:true, source: snapToday.exactSource, file: snapToday.exactFile||'', at: snapToday.exactAt, by: snapToday.exactBy, forDay: snapToday.exactFor, redirected: snapToday.exactRedirected || {} }
-        : { exact:false };
+        : { exact:false, part };
       // V9.63 — repartir de la colonne STOCK MU du Sheet (efface les corrections manuelles du jour)
       const resetFromSheet = async (by) => {
         const ovs = {}; Object.keys((snapToday && snapToday.overrides) || {}).forEach(k => { ovs[k] = null; });
@@ -18000,7 +18027,7 @@
       const undo = async () => { setBusy(true); try { await reel.cancelSheet(); } finally { setBusy(false); } };
       return (
         <div style={{background:'#f7f9ff',border:'1px solid #d6e0f5',borderRadius:10,padding:'8px 12px',fontSize:12,color:'#2c4a8c'}}>
-          <div style={{fontSize:13}}>🗓️ MU pour la distribution du <b style={{textTransform:'capitalize'}}>{lbl(reel.nextDay)}</b>{reel.nextOrdersCount ? ` · ${reel.nextOrdersCount} commande(s) dans l'appli → MU exacte` : ' · aucune commande chargée pour ce jour → MU estimée'}</div>
+          <div style={{fontSize:13}}>🗓️ MU pour la distribution du <b style={{textTransform:'capitalize'}}>{lbl(reel.nextDay)}</b>{reel.nextOrdersCount ? ` · ${reel.nextOrdersCount} commande(s) dans l'appli → ${reel.cmdInfo && reel.cmdInfo.exact ? 'MU exacte' : 'MU estimée'}` : ' · aucune commande chargée pour ce jour → MU estimée'}</div>
           <div style={{marginTop:3}}>📦 Stock PDP = <b>{srcTxt}</b></div>
           <div style={{display:'flex',gap:6,flexWrap:'wrap',marginTop:6}}>
             {/* V9.92 — bouton « Reprendre le stock du Sheet » retiré : le stock vient des inventaires, les commandes du chargement de 10h */}
@@ -18022,6 +18049,10 @@
       if(info.tourHist!==undefined) return ( // V11.44
         <div style={{background:'#ede7f6',border:'1px solid #b39ddb',borderRadius:10,padding:'8px 12px',fontSize:12,color:'#4527a0'}}>
           ⏩ <b>MU du samedi estimée</b> : {info.tourLive ? <>commandes du samedi lues à <b>{muTime(info.tourLive.at)}</b> ({info.tourLive.n} commandes{info.tourLive.frac!=null ? `, d'habitude ${info.tourLive.frac} % passées à cette heure` : ''}) <b>+ {info.tourLive.pct} %</b>, moins ce qui a été fait en trop pour vendredi</> : info.tourHist==null ? 'calcul…' : info.tourHist ? `commandes du samedi pas encore lues → moyenne des ${info.tourHist} dernier(s) samedi(s) + 15 %` : 'pas d\'historique de samedi trouvé → estimation du Sheet'}. Elle devient exacte vendredi au chargement des commandes.
+        </div>);
+      if(info.part) return ( // V12.61
+        <div style={{background:'#fff8e1',border:'2px solid #ffb300',borderRadius:10,padding:'10px 12px',fontSize:14,color:'#6d4c00'}}>
+          ⏳ <b>MU estimée : {info.part.n} commandes déjà chargées ({muTime(info.part.at)}) + {info.part.pct} %.</b> Les quantités peuvent encore bouger. Elle passe en <b>EXACTE</b> au chargement final de 10h.
         </div>);
       return (
         <div style={{background:'#fff8e1',border:'1px solid #ffe082',borderRadius:10,padding:'8px 12px',fontSize:12,color:'#8d6e00',display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap'}}>
@@ -23652,6 +23683,24 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           part('🧺 Prépa', prepPct, eP, tP, null),
           part('🥕 MU du jour', mu ? mu.pct : null, eM, tM, mu ? `${mu.fait} / ${mu.need} sachets${mu.hier ? ` · dont ${mu.hier} faits hier (stock MU)` : ''}${mu.avance ? ` · +${mu.avance} d'avance (pas comptés ici)` : ''}` : 'MU pas encore ouverte aujourd\'hui')));
     }
+    // V12.61 — % de MU ajouté aux commandes chargées avant 10h
+    function KbMuPctCard() {
+      const showToast = React.useContext(ToastContext);
+      const cur = useMuPct();
+      const [v, setV] = React.useState('');
+      React.useEffect(() => { if (cur != null) setV(String(cur)); }, [cur]);
+      const ok = v !== '' && Number(v) >= 0 && Number(v) <= 100;
+      const save = async () => { try { await storage.setDoc('app_config', 'mu_regles', { pct: kbMuPctNorm(v), at: Date.now() }); showToast('✓ MU avant 10h : + ' + kbMuPctNorm(v) + ' %'); } catch (e) { showToast('Erreur : ' + e.message); } };
+      return (
+        <div className="card" style={{ padding: 14 }}>
+          <strong style={{ fontSize: 17 }}>🥕 MU avant 10h</strong>
+          <div style={{ fontSize: 14, color: 'var(--ink-soft)', marginTop: 2 }}>Quand les commandes sont chargées avant 10h, la MU prend ces commandes et ajoute ce pourcentage pour celles qui vont encore arriver. Au chargement final de 10h, elle passe sur les vraies commandes.</div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10 }}>
+            <label style={{ fontSize: 18, fontWeight: 700 }}>+ <input aria-label="Pourcentage ajouté" type="number" min="0" max="100" value={v} onChange={e => setV(e.target.value)} style={{ fontSize: 18, padding: 6, width: 80 }} /> %</label>
+            <button type="button" className="btn-primary" disabled={!ok || cur == null || Number(v) === cur} onClick={save}>Enregistrer</button>
+          </div>
+        </div>);
+    }
     // V11.48 — Master › Livraison & réglages › ⏱️ Horaires de prépa
     function KbHorairesPrepaPage({ session }) {
       const showToast = React.useContext(ToastContext);
@@ -23676,6 +23725,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             Sert au bandeau de la prépa : « à cette heure-ci, normalement X % de prépa et Y % de MU ». 🧠 L'appli apprend : chaque jour elle note le % réel toutes les 15 min ; dès 2 mêmes jours de semaine enregistrés, le « normalement » vient de ces jours passés (moyenne des 6 derniers). En attendant, le % attendu monte régulièrement entre le début et la fin.
             Les profils « tournée unique » s'appliquent seulement si la case 🚚 Tournée unique vendredi est cochée.
           </div>
+          <KbMuPctCard />
           <div className="card" style={{ padding: 14 }}>
             <strong style={{ fontSize: 17 }}>🔮 Cadence habituelle par personne</strong>
             <div style={{ fontSize: 13, color: 'var(--ink-mute)' }}>Sert à l'heure de fin estimée tant que la cadence du jour n'est pas encore mesurée (10 min de suivi).</div>

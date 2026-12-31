@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- FICHIER GÉNÉRÉ (V12.60) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
+<!-- FICHIER GÉNÉRÉ (V12.61) depuis index.src.html — pour modifier l'appli, modifier index.src.html puis recompiler. -->
 <html lang="fr">
 <head>
   <meta charset="UTF-8" />
@@ -748,7 +748,7 @@ function siteLabel(code) {
 }
 const BOUTIQUES = ['BIC', 'BOR', 'STB', 'PDP', 'TOL', 'ROB', 'PDC'];
 const KOOVEA_OFFLINE_MIN = 120;
-const APP_VERSION = 'V12.60';
+const APP_VERSION = 'V12.61';
 const DISTRIB_SCHEDULE = {
   0: [],
   1: [],
@@ -33160,6 +33160,41 @@ function muSheetStock(flIdx) {
   });
   return stock;
 }
+const KB_MU_PCT_DEF = 15;
+const kbMuPctNorm = v => {
+  const n = Number(v);
+  return v == null || v === '' || isNaN(n) ? KB_MU_PCT_DEF : Math.max(0, Math.min(100, Math.round(n)));
+};
+function useMuPct() {
+  const [p, setP] = React.useState(null);
+  React.useEffect(() => {
+    const u = kbDocSub('app_config', 'mu_regles', d => setP(kbMuPctNorm(d && d.pct)));
+    return () => {
+      u && u();
+    };
+  }, []);
+  return p;
+}
+function kbMuPartial(d, day, dateKey, flIdx, keys, pct) {
+  if (pct == null || !d || !(d.orders || []).length || !flIdx || !Object.keys(flIdx).length || kbOrdersFinal(day, d)) return null;
+  const ex = muExactFromLines(muLinesFromOrders(d.orders), flIdx);
+  if (!ex.matched) return null;
+  const map = {};
+  Object.entries(ex.exact).forEach(([k, v]) => {
+    map[k] = Math.round((Number(v) || 0) * (1 + pct / 100));
+  });
+  const at = Math.max(new Date(d.uploadedAt || 0).getTime() || 0, new Date(d.psLoadedAt || 0).getTime() || 0);
+  if (at < new Date(dateKey + 'T00:00:00').getTime()) {
+    const sum = f => (keys || []).reduce((t, k) => t + (Number(f(k)) || 0), 0);
+    if (sum(k => map[k]) <= sum(k => flIdx[k] && flIdx[k].est)) return null;
+  }
+  return {
+    map,
+    n: d.orders.length,
+    at,
+    pct
+  };
+}
 async function muComputeStartStock(dateKey, flIdx, snapToday) {
   if (snapToday && snapToday.startFromSheet) return {
     stock: muSheetStock(flIdx),
@@ -33386,13 +33421,15 @@ function useMuReel(dateKey, items, flRows, entries, targetDay, opts) {
     }).catch(() => {});
   }, [ready, nextOrders, flIdx, snapToday && snapToday.exactJson, snapToday && snapToday.exactSource, snapToday && snapToday.exactAt, dateKey, nextDay]);
   const exact = snapToday && snapToday.exactFor && snapToday.exactFor !== nextDay ? null : muExactOf(snapToday);
+  const muPct = useMuPct();
+  const part = React.useMemo(() => tourAdv ? null : kbMuPartial(nextOrders, nextDay, dateKey, flIdx, (items || []).map(it => muKey(muName(it))), muPct), [tourAdv, nextOrders, nextDay, dateKey, flIdx, items, muPct]);
   const rows = React.useMemo(() => {
     const out = [];
     (items || []).forEach(it => {
       const name = muName(it),
         k = muKey(name);
       const fl = flIdx[k];
-      const estim = tourAdv && liveEst ? Math.max(0, liveEst.map[k] || 0) : tourAdv && histEst && histEst.n ? Math.max(0, histEst.map[k] || 0) : fl && fl.est != null ? Math.max(0, Math.round(fl.est)) : muEst(it) > 0 ? Math.max(0, Math.round(muEst(it))) : fl && fl.ventes != null ? Math.max(0, Math.round(fl.ventes)) : 0;
+      const estim = tourAdv && liveEst ? Math.max(0, liveEst.map[k] || 0) : tourAdv && histEst && histEst.n ? Math.max(0, histEst.map[k] || 0) : part ? Math.max(0, part.map[k] || 0) : fl && fl.est != null ? Math.max(0, Math.round(fl.est)) : muEst(it) > 0 ? Math.max(0, Math.round(muEst(it))) : fl && fl.ventes != null ? Math.max(0, Math.round(fl.ventes)) : 0;
       const commandes = exact ? Math.max(0, Math.round(Number(exact[k]) || 0)) : estim;
       const ov = snapToday && snapToday.overrides ? snapToday.overrides[k] : null;
       const auto = start ? start.stock[k] || 0 : 0;
@@ -33415,7 +33452,7 @@ function useMuReel(dateKey, items, flRows, entries, targetDay, opts) {
       });
     });
     return out;
-  }, [items, flIdx, start, snapToday, faitToday, tourAdv, histEst, liveEst]);
+  }, [items, flIdx, start, snapToday, faitToday, tourAdv, histEst, liveEst, part]);
   const byKey = React.useMemo(() => {
     const m = {};
     rows.forEach(r => {
@@ -33472,7 +33509,8 @@ function useMuReel(dateKey, items, flRows, entries, targetDay, opts) {
     forDay: snapToday.exactFor,
     redirected: snapToday.exactRedirected || {}
   } : {
-    exact: false
+    exact: false,
+    part
   };
   const resetFromSheet = async by => {
     const ovs = {};
@@ -33568,7 +33606,7 @@ function MuDayStockBar({
     style: {
       textTransform: 'capitalize'
     }
-  }, lbl(reel.nextDay)), reel.nextOrdersCount ? ` · ${reel.nextOrdersCount} commande(s) dans l'appli → MU exacte` : ' · aucune commande chargée pour ce jour → MU estimée'), React.createElement("div", {
+  }, lbl(reel.nextDay)), reel.nextOrdersCount ? ` · ${reel.nextOrdersCount} commande(s) dans l'appli → ${reel.cmdInfo && reel.cmdInfo.exact ? 'MU exacte' : 'MU estimée'}` : ' · aucune commande chargée pour ce jour → MU estimée'), React.createElement("div", {
     style: {
       marginTop: 3
     }
@@ -33619,6 +33657,17 @@ function MuCmdBanner({
         color: '#4527a0'
       }
     }, "\u23E9 ", React.createElement("b", null, "MU du samedi estim\xE9e"), " : ", info.tourLive ? React.createElement(React.Fragment, null, "commandes du samedi lues \xE0 ", React.createElement("b", null, muTime(info.tourLive.at)), " (", info.tourLive.n, " commandes", info.tourLive.frac != null ? `, d'habitude ${info.tourLive.frac} % passées à cette heure` : '', ") ", React.createElement("b", null, "+ ", info.tourLive.pct, " %"), ", moins ce qui a \xE9t\xE9 fait en trop pour vendredi") : info.tourHist == null ? 'calcul…' : info.tourHist ? `commandes du samedi pas encore lues → moyenne des ${info.tourHist} dernier(s) samedi(s) + 15 %` : 'pas d\'historique de samedi trouvé → estimation du Sheet', ". Elle devient exacte vendredi au chargement des commandes.")
+  );
+  if (info.part) return (React.createElement("div", {
+      style: {
+        background: '#fff8e1',
+        border: '2px solid #ffb300',
+        borderRadius: 10,
+        padding: '10px 12px',
+        fontSize: 14,
+        color: '#6d4c00'
+      }
+    }, "\u23F3 ", React.createElement("b", null, "MU estim\xE9e : ", info.part.n, " commandes d\xE9j\xE0 charg\xE9es (", muTime(info.part.at), ") + ", info.part.pct, " %."), " Les quantit\xE9s peuvent encore bouger. Elle passe en ", React.createElement("b", null, "EXACTE"), " au chargement final de 10h.")
   );
   return React.createElement("div", {
     style: {
@@ -47295,6 +47344,71 @@ function KbPaceStrip({
     }
   }, part('🧺 Prépa', prepPct, eP, tP, null), part('🥕 MU du jour', mu ? mu.pct : null, eM, tM, mu ? `${mu.fait} / ${mu.need} sachets${mu.hier ? ` · dont ${mu.hier} faits hier (stock MU)` : ''}${mu.avance ? ` · +${mu.avance} d'avance (pas comptés ici)` : ''}` : 'MU pas encore ouverte aujourd\'hui')));
 }
+function KbMuPctCard() {
+  const showToast = React.useContext(ToastContext);
+  const cur = useMuPct();
+  const [v, setV] = React.useState('');
+  React.useEffect(() => {
+    if (cur != null) setV(String(cur));
+  }, [cur]);
+  const ok = v !== '' && Number(v) >= 0 && Number(v) <= 100;
+  const save = async () => {
+    try {
+      await storage.setDoc('app_config', 'mu_regles', {
+        pct: kbMuPctNorm(v),
+        at: Date.now()
+      });
+      showToast('✓ MU avant 10h : + ' + kbMuPctNorm(v) + ' %');
+    } catch (e) {
+      showToast('Erreur : ' + e.message);
+    }
+  };
+  return React.createElement("div", {
+    className: "card",
+    style: {
+      padding: 14
+    }
+  }, React.createElement("strong", {
+    style: {
+      fontSize: 17
+    }
+  }, "\uD83E\uDD55 MU avant 10h"), React.createElement("div", {
+    style: {
+      fontSize: 14,
+      color: 'var(--ink-soft)',
+      marginTop: 2
+    }
+  }, "Quand les commandes sont charg\xE9es avant 10h, la MU prend ces commandes et ajoute ce pourcentage pour celles qui vont encore arriver. Au chargement final de 10h, elle passe sur les vraies commandes."), React.createElement("div", {
+    style: {
+      display: 'flex',
+      gap: 10,
+      alignItems: 'center',
+      marginTop: 10
+    }
+  }, React.createElement("label", {
+    style: {
+      fontSize: 18,
+      fontWeight: 700
+    }
+  }, "+ ", React.createElement("input", {
+    "aria-label": "Pourcentage ajout\xE9",
+    type: "number",
+    min: "0",
+    max: "100",
+    value: v,
+    onChange: e => setV(e.target.value),
+    style: {
+      fontSize: 18,
+      padding: 6,
+      width: 80
+    }
+  }), " %"), React.createElement("button", {
+    type: "button",
+    className: "btn-primary",
+    disabled: !ok || cur == null || Number(v) === cur,
+    onClick: save
+  }, "Enregistrer")));
+}
 function KbHorairesPrepaPage({
   session
 }) {
@@ -47367,7 +47481,7 @@ function KbHorairesPrepaPage({
       padding: 12,
       fontSize: 14
     }
-  }, "Sert au bandeau de la pr\xE9pa : \xAB \xE0 cette heure-ci, normalement X % de pr\xE9pa et Y % de MU \xBB. \uD83E\uDDE0 L'appli apprend : chaque jour elle note le % r\xE9el toutes les 15 min ; d\xE8s 2 m\xEAmes jours de semaine enregistr\xE9s, le \xAB normalement \xBB vient de ces jours pass\xE9s (moyenne des 6 derniers). En attendant, le % attendu monte r\xE9guli\xE8rement entre le d\xE9but et la fin. Les profils \xAB tourn\xE9e unique \xBB s'appliquent seulement si la case \uD83D\uDE9A Tourn\xE9e unique vendredi est coch\xE9e."), React.createElement("div", {
+  }, "Sert au bandeau de la pr\xE9pa : \xAB \xE0 cette heure-ci, normalement X % de pr\xE9pa et Y % de MU \xBB. \uD83E\uDDE0 L'appli apprend : chaque jour elle note le % r\xE9el toutes les 15 min ; d\xE8s 2 m\xEAmes jours de semaine enregistr\xE9s, le \xAB normalement \xBB vient de ces jours pass\xE9s (moyenne des 6 derniers). En attendant, le % attendu monte r\xE9guli\xE8rement entre le d\xE9but et la fin. Les profils \xAB tourn\xE9e unique \xBB s'appliquent seulement si la case \uD83D\uDE9A Tourn\xE9e unique vendredi est coch\xE9e."), React.createElement(KbMuPctCard, null), React.createElement("div", {
     className: "card",
     style: {
       padding: 14
