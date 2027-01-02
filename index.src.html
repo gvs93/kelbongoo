@@ -830,7 +830,11 @@
     // la dernière valeur connue n'est PLUS présentée comme la température actuelle ni comme une
     // alerte live (évite un faux « au-dessus du seuil » sur une mesure vieille de plusieurs mois).
     const KOOVEA_OFFLINE_MIN = 120; // minutes (ajustable)
-    const APP_VERSION = 'V12.64';
+    const APP_VERSION = 'V12.65';
+    // V12.65 — (02/01/2027) Demande Henry. • Récupération des rolls / dollies / cagettes VIDES supprimée partout (carte boutique, clôture,
+    //   chauffeur, prépa, master, alertes, mail des retards). Restent : retours PDP de produits, consignes, palettes EPAL. Anciennes demandes : masquées, pas effacées.
+    //   • N° de cagette Retour PDP : jamais redonné tant que la cagette n'est pas DÉPOSÉE à l'entrepôt (avant : libéré dès « traité », même sans
+    //   dépôt) ; relu sur le serveur avant d'afficher un nouveau n° et avant d'enregistrer (2 tablettes en même temps).
     // V12.64 — (02/01/2027) Mail « ↩️ Retours PDP en retard · pas récupérés » : hg@ seul, rr@ retiré (demande Henry). Les autres mails à rr@ ne changent pas.
     // V12.63 — (31/12/2026) Avancement de la prépa : si une tablette pas à jour envoie encore l'ancien compteur (ou rien), le Master le calcule
     //   lui-même depuis la prépa (toutes les 60 s, seulement dans ce cas) → plus jamais bloqué par une tablette.
@@ -2238,16 +2242,18 @@
     //   + les commandes NON RÉCUPÉRÉES renvoyées à PDP (followups forceReturnPdp) côté chauffeur, si `followups` est fourni.
     function kbPdpDays(a, b) { try { return Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 86400000); } catch (_) { return 0; } }
     function kbPdpIsoDay(iso) { try { const d = new Date(iso); return isNaN(d) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; } catch (_) { return ''; } }
+    // V12.65 — anciennes demandes « contenants vides » (kind 'rolls') : ignorées partout
+    const kbNoRolls = (a) => (a || []).filter(r => r && r.kind !== 'rolls');
     function computeOverduePdpReturns(manualReturns, followups) {
       const today = todayKey();
       const out = [];
       const atPdp = (x) => String((x && x.site) || '').toUpperCase() === 'PDP';
-      for (const r of (manualReturns || [])) {
+      for (const r of kbNoRolls(manualReturns)) {
         if (r.status === 'treated') continue;
         const base = {
           id: r.id, src: 'manual', site: r.site, produit: r.produit || r.productLabel, producteur: r.producteur || '',
           qty: r.qty || 1, dlc: r.dlc || '', day: r.day, client: r.clientName || '', askedBy: r.createdBy || '',
-          motif: r.kind === 'rolls' ? 'Contenants vides (rolls / dollies / cagettes)' : (r.anomalyLabel || 'Retour PDP'),
+          motif: r.anomalyLabel || 'Retour PDP',
           crate: r.crateId ? (r.crateLabel || kbCrateLabel(r.site, r.crateNo)) : '', // V12.37
           recoveredAt: r.recoveredAt || '', recoveredBy: r.recoveredBy || '', depositedAt: r.depositedAt || '', depositedBy: r.depositedBy || '',
         };
@@ -6693,7 +6699,7 @@
     //     une cagette d'un jour précédent est considérée fermée (envoyée au chauffeur chaque jour de distrib).
     //   • Commande entière d'un client (validée par Henry) = SA cagette « BOR RETOUR PDP n°05 · NOM · distrib du … » : la boutique
     //     confirme « il y a bien N articles », sinon liste de ce qui manque + pourquoi.
-    //   • Numéro : continue tant que des cagettes du lieu ne sont pas traitées à l'entrepôt ; repart à 01 quand tout est traité.
+    //   • Numéro : continue tant que des cagettes du lieu ne sont pas déposées ET traitées à l'entrepôt ; repart à 01 ensuite (V12.65).
     //   • Chauffeur : par cagette, il COMPTE les articles + 📷 photo OBLIGATOIRE → « ✓ Cagette prise ». Moins que prévu → mail rr@
     //     (« devait avoir ces produits »), l'entrepôt vérifie le détail. Puis « 🏭 Déposé à l'entrepôt » → prépa, traité par cagette.
     //   Champs : pdp_returns.crateId / crateNo / crateLabel / crateDay / crateBy / crateAt / crateClosedAt ;
@@ -6708,14 +6714,36 @@
     // cagette d'une commande client (followup ou copie pdp_pickups)
     const kbOrderCrate = (f) => f ? (f.pdpCrate && f.pdpCrate.id ? f.pdpCrate : (f.crateId ? { id: f.crateId, no: f.crateNo, label: f.crateLabel } : null)) : null;
     // Cagettes NON traitées d'un lieu (produits + commandes client) → numéros pris
-    function kbCrateUsedNos(manual, picks, site) {
-      const S = String(site || '').toUpperCase(), used = new Set();
-      (manual || []).forEach(r => { if (r && r.crateId && String(r.site || '').toUpperCase() === S && r.status !== 'treated') used.add(Number(r.crateNo) || 0); });
-      (picks || []).forEach(p => { const c = kbOrderCrate(p); if (c && String(p.site || '').toUpperCase() === S) used.add(Number(c.no) || 0); });
+    //   V12.65 — « traité » sans dépôt (destination choisie par le master avant l'arrivée) : la cagette porte encore son n°
+    //   en boutique ou dans le camion → n° gardé, 14 jours au plus (sinon un dépôt jamais noté bloquerait le n° pour toujours).
+    const KB_CRATE_KEEP_DAYS = 14;
+    function kbCrateUsedNos(manual, picks, site, fus) {
+      const S = String(site || '').toUpperCase(), used = new Set(), lim = addDays(todayKey(), -KB_CRATE_KEEP_DAYS);
+      const here = (x) => String((x && x.site) || '').toUpperCase() === S;
+      (manual || []).forEach(r => { if (!r || !r.crateId || !here(r)) return;
+        if (r.status !== 'treated' || (!r.depositedAt && String(r.crateDay || r.day || '') >= lim)) used.add(Number(r.crateNo) || 0); });
+      (picks || []).forEach(p => { const c = kbOrderCrate(p); if (c && here(p)) used.add(Number(c.no) || 0); });
+      // commandes client : la fiche de suivi porte aussi le n° (copie pdp_pickups pas encore écrite, ou déjà retirée)
+      (fus || []).forEach(f => { const c = f && f.pdpCrate; if (!c || !c.id || !here(f)) return;
+        const live = !KB_FU_TERMINAL.includes(f.status) && f.forceReturnPdp;
+        const notDep = f.status === 'returned' && !f.pdpDepositedAt && String(c.at || '').slice(0, 10) >= lim;
+        if (live || notDep) used.add(Number(c.no) || 0); });
       used.delete(0);
       return used;
     }
-    function kbCrateNextNo(manual, picks, site) { const u = kbCrateUsedNos(manual, picks, site); return u.size ? Math.max(...u) + 1 : 1; }
+    const kbNextOf = (used) => used.size ? Math.max(...used) + 1 : 1;
+    // V12.65 — n° pris, relus sur le SERVEUR (l'écran peut être en retard : tablette rouverte, 2 tablettes). Réseau absent : ce que l'écran connaît.
+    async function kbCrateUsedFresh(site, D) {
+      const S = String(site || '').toUpperCase();
+      const local = kbCrateUsedNos(D.manual, D.picks, S);
+      if (!firebaseConfigured) return local;
+      const rd = (c) => Promise.race([
+        fb.getDocs(fb.query(fb.collection(fb.db, c), fb.where('site', '==', S))).then(q => q.docs.map(d => ({ id: d.id, ...d.data() }))),
+        new Promise(ok => setTimeout(() => ok([]), 5000))]).catch(() => []);
+      const [m, p, f] = await Promise.all([rd('pdp_returns'), rd('pdp_pickups'), rd('followups')]);
+      kbCrateUsedNos(m, p, S, f).forEach(n => local.add(n));
+      return local;
+    }
     // Regroupe les produits (pdp_returns) par cagette
     function kbCrateGroups(manual, site) {
       const S = site ? String(site).toUpperCase() : null, g = {};
@@ -6734,7 +6762,7 @@
       const [manual, setManual] = React.useState(null);
       const [picks, setPicks] = React.useState(null);
       React.useEffect(() => {
-        const u1 = storage.subscribe('pdp_returns', a => setManual(a || []));
+        const u1 = storage.subscribe('pdp_returns', a => setManual(kbNoRolls(a)));
         const u2 = storage.subscribe('pdp_pickups', a => setPicks(a || []));
         return () => { u1 && u1(); u2 && u2(); };
       }, []);
@@ -6774,6 +6802,15 @@
         // crate : { id, no, label, units } (existante) ou nouvelle
         setBusy(true);
         try {
+          if (crate.fresh) { // V12.65 — nouvelle cagette : n° encore libre ?
+            const used = await kbCrateUsedFresh(S, D);
+            if (used.has(crate.no)) {
+              const n2 = kbNextOf(used);
+              setNewFor({ no: n2, label: kbCrateLabel(S, n2) });
+              alert(`La cagette n°${String(crate.no).padStart(2, '0')} existe déjà et n'est pas encore déposée à l'entrepôt.\nÉcris n°${String(n2).padStart(2, '0')} à la place.`);
+              return;
+            }
+          }
           const now = new Date().toISOString(), q = kbRetUnits(r);
           const room = KB_CRATE_MAX - (crate.units || 0);
           if (q > room && room > 0 && q > KB_CRATE_MAX) {
@@ -6795,6 +6832,11 @@
           setNewFor(null);
         } catch (e) { alert('Erreur : ' + ((e && e.message) || e)); } finally { setBusy(false); }
       };
+      const askNew = async () => { // V12.65 — n° relu sur le serveur avant de le faire écrire
+        setBusy(true);
+        try { const n = kbNextOf(await kbCrateUsedFresh(S, D)); setNewFor({ no: n, label: kbCrateLabel(S, n) }); }
+        finally { setBusy(false); }
+      };
       const closeCrate = async (c) => {
         if (!confirm(`Fermer la cagette ${c.label} (${c.units} article${c.units > 1 ? 's' : ''}) ?\nElle part au chauffeur, plus rien ne pourra y être ajouté.`)) return;
         setBusy(true); try { await kbCrateClose(c, who); showToast('✅ ' + c.label + ' fermée → chauffeur'); } finally { setBusy(false); }
@@ -6812,7 +6854,6 @@
       if (!todo.length) return bar || null;
       const r = todo[0], q = kbRetUnits(r);
       const fits = open.filter(c => c.units + q <= KB_CRATE_MAX);
-      const nextNo = kbCrateNextNo(D.manual, D.picks, S);
       const nw = newFor || null;
       return (
         <>
@@ -6830,12 +6871,12 @@
                   <button key={c.id} type="button" disabled={busy} onClick={() => put(r, c)} style={{ width: '100%', minHeight: 70, marginTop: 8, borderRadius: 14, border: 'none', background: '#2e7d32', color: '#fff', fontSize: 20, fontWeight: 900, cursor: 'pointer' }}>
                     ✓ Mis dans la {c.label.replace(S + ' RETOUR PDP ', 'cagette ')}<div style={{ fontSize: 15, fontWeight: 700 }}>{c.units} → {c.units + q}/{KB_CRATE_MAX} articles</div></button>))}
                 {open.length > 0 && !fits.length && <div style={{ fontSize: 15, fontWeight: 700, color: '#c62828', marginTop: 8 }}>Pas assez de place dans la cagette ouverte (max {KB_CRATE_MAX} articles).</div>}
-                <button type="button" disabled={busy} onClick={() => setNewFor({ no: nextNo, label: kbCrateLabel(S, nextNo) })} style={{ width: '100%', minHeight: 62, marginTop: 10, borderRadius: 14, border: '3px solid #e65100', background: '#fff', color: '#e65100', fontSize: 19, fontWeight: 900, cursor: 'pointer' }}>🆕 Nouvelle cagette n°{String(nextNo).padStart(2, '0')}</button>
+                <button type="button" disabled={busy} onClick={askNew} style={{ width: '100%', minHeight: 62, marginTop: 10, borderRadius: 14, border: '3px solid #e65100', background: '#fff', color: '#e65100', fontSize: 19, fontWeight: 900, cursor: 'pointer' }}>{busy ? '⏳…' : '🆕 Nouvelle cagette'}</button>
               </>}
               {nw && <>
                 <KbCrateTag label={nw.label} />
                 <div style={{ fontSize: 16, fontWeight: 700 }}>Puis mets le produit dedans.</div>
-                <button type="button" disabled={busy} onClick={() => put(r, { id: kbCrateNewId(S, nw.no), no: nw.no, label: nw.label, units: 0 })} style={{ width: '100%', minHeight: 66, marginTop: 10, borderRadius: 14, border: 'none', background: '#2e7d32', color: '#fff', fontSize: 20, fontWeight: 900 }}>{busy ? '⏳…' : '✓ C\'est écrit, le produit est dedans'}</button>
+                <button type="button" disabled={busy} onClick={() => put(r, { id: kbCrateNewId(S, nw.no), no: nw.no, label: nw.label, units: 0, fresh: true })} style={{ width: '100%', minHeight: 66, marginTop: 10, borderRadius: 14, border: 'none', background: '#2e7d32', color: '#fff', fontSize: 20, fontWeight: 900 }}>{busy ? '⏳…' : '✓ C\'est écrit, le produit est dedans'}</button>
                 <button type="button" disabled={busy} onClick={() => setNewFor(null)} className="btn-ghost" style={{ marginTop: 6 }}>← Retour</button>
               </>}
               {todo.length > 1 && <div className="fs-count">{todo.length - 1} autre(s) produit(s) à ranger</div>}
@@ -6862,7 +6903,15 @@
       const hv = (i) => have[i] == null ? qOf(items[i]) : have[i];
       const S = String(site || f.site || '').toUpperCase();
       const existing = kbOrderCrate(f);
-      const no = existing ? existing.no : (D.ready ? kbCrateNextNo(D.manual, D.picks, S) : null);
+      // V12.65 — n° relu sur le serveur une fois, puis FIXE à l'écran (il est écrit sur la cagette) ; revérifié à l'enregistrement
+      const [newNo, setNewNo] = React.useState(null);
+      React.useEffect(() => {
+        if (existing || !D.ready || newNo) return;
+        let on = true;
+        kbCrateUsedFresh(S, D).then(u => { if (on) setNewNo(n => n || kbNextOf(u)); });
+        return () => { on = false; };
+      }, [D.ready, !!existing]);
+      const no = existing ? existing.no : newNo;
       const label = existing ? existing.label : (no ? kbCrateLabel(S, no) : '…');
       const missIdx = items.map((_, i) => i).filter(i => hv(i) < qOf(items[i]));
       const reasonsOk = missIdx.every(i => why[i] && (why[i] !== 'Autre' || String(whyTxt[i] || '').trim().length >= 3));
@@ -6871,6 +6920,14 @@
       const save = async (allThere) => {
         setBusy(true);
         try {
+          if (!existing) {
+            const used = await kbCrateUsedFresh(S, D);
+            if (used.has(no)) {
+              const n2 = kbNextOf(used); setNewNo(n2);
+              alert(`La cagette n°${String(no).padStart(2, '0')} existe déjà et n'est pas encore déposée à l'entrepôt.\nÉcris n°${String(n2).padStart(2, '0')} à la place, puis valide.`);
+              return;
+            }
+          }
           const now = new Date().toISOString(), who = `${session.name} (${ini.trim().toUpperCase()})`;
           const keep = [], lost = [];
           items.forEach((it, i) => {
@@ -10578,7 +10635,7 @@
     const KB_CARNET = [
       { k: 'nonrecup', ic: '📞', t: 'Non récupérés', d: 'Commandes pas venues chercher : relances, retour PDP' },
       { k: 'oublis', ic: '🧺', t: 'Casiers oubliés & erreurs client', d: 'Produits oubliés dans un casier · casier / cagette pris par erreur' },
-      { k: 'retours', ic: '🔁', t: 'Retours rolls · dollies · cagettes & consignes', d: 'Ce que le chauffeur doit reprendre · consignes rendues' },
+      { k: 'retours', ic: '🔁', t: 'Retours consignes', d: 'Consignes rendues par les clients' },
       { k: 'pain', ic: '🥖', t: 'Commande pain', d: 'Les pains du jour · commande du pain Pribon (avant 10h la veille)' },
       { k: 'infos', ic: '📋', t: 'Infos du jour', d: 'Messages et consignes de la journée' },
       // V11.83 — température (sortie de la barre du bas) + message au bureau (sorti des Infos du jour)
@@ -10613,7 +10670,7 @@
             </div>
             {oubTab === 'swaps' ? <SwapSubPage session={session} currentSite={currentSite} swaps={swaps} /> : <OublisSubPage session={session} currentSite={currentSite} forgottens={forg} consumersByEmail={consumersByEmail} />}
           </>}
-          {sec === 'retours' && <><KbRollsReturnCard session={session} site={currentSite} /><ConsignesPage session={session} currentSite={currentSite} orders={orders} isClosed={isClosed} consumersByEmail={consumersByEmail} /></>}
+          {sec === 'retours' && <ConsignesPage session={session} currentSite={currentSite} orders={orders} isClosed={isClosed} consumersByEmail={consumersByEmail} />}
           {sec === 'pain' && <KbPainSuivi currentSite={currentSite} session={session} />}
           {sec === 'infos' && <InfosPage session={session} currentSite={currentSite} />}
           {/* V12.31 — températures retirées (demande Henry) */}
@@ -14627,7 +14684,7 @@
         const u1 = storage.subscribe('consignes', setConsignes);
         const u2 = storage.subscribe('followups', setFollowups);
         const u3 = storage.subscribe('forgotten_items', (arr) => setForgottens((arr || []).filter(f => !kbIsSwap(f))));
-        const u4 = storage.subscribe('pdp_returns', setPdpReturns);
+        const u4 = storage.subscribe('pdp_returns', a => setPdpReturns(kbNoRolls(a)));
         return () => { u1 && u1(); u2 && u2(); u3 && u3(); u4 && u4(); };
       }, []);
 
@@ -16654,7 +16711,6 @@
           <p style={{color:'var(--ink-soft)',fontSize:13,marginTop:-8}}>
             Validation de fin de journée. Les non-passés iront dans le suivi.
           </p>
-          <KbRollsReturnCard session={session} site={currentSite} />
 
           {session.isMaster && pastUnclosed.length > 0 && (
             <div className="alert-red">
@@ -26369,7 +26425,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     if (!confirm((notDone.length ? `⚠️ Pas encore fini : ${notDone.join(', ')}\n\n` : '') + `Prévenir Probon Rungis (départ ${String(tourCfg.depart).replace(':', 'h')}) ?\n\n${list.map(x => `${x.site} : ${x.rolls} roll(s) + ${x.dolly} dolly`).join('\n')}`)) return;
     setTourBusy(true);
     try {
-      kbContainersDeliver(day, list);
       const lg = await kbSendRungis(day, user, list);
       await storage.setDoc(`day_${day}_prep`, 'meta', { tourSentAt: new Date().toISOString(), tourSentBy: user, tourList: list, tourMailOk: !!lg.ok });
       showToast(lg.ok ? `🚚 Rungis prévenu : ${list.reduce((a, x) => a + x.rolls, 0)} roll(s) · ${list.reduce((a, x) => a + x.dolly, 0)} dolly` : '⚠️ Mail Rungis non envoyé : ' + lg.error);
@@ -26385,10 +26440,8 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       rolls: Math.max(0, rg.rolls[s] || 0),
       dolly: Math.max(0, parseInt(rg.dolly[s], 10) || 0)
     }));
-    const kbContOk = list.length ? 1 : 0;
     if (!confirm(prep.closed ? `Envoyer le mail à Probon Rungis ?\n\n${list.map(x => `${x.site} : ${x.rolls} roll(s) + ${x.dolly} dolly`).join('\n')}` : list.length ? `Clôturer la prépa et prévenir Probon Rungis ?\n\n${list.map(x => `${x.site} : ${x.rolls} roll(s) + ${x.dolly} dolly`).join('\n')}` : 'Clôturer la prépa ?\n\nAucun lieu coché : pas de mail à Rungis.')) return;
     setRgBusy(true);
-    if (kbContOk) kbContainersDeliver(day, list); // V11.43 — rolls / dollies livrés → stock sur place des lieux
     try {
       if (prep.closed) {
         if (!list.length) {
@@ -33915,7 +33968,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       React.useEffect(() => {
         const put = (k) => (arr) => setAdm(a => ({ ...a, [k]: arr || [] }));
         const us = [storage.subscribe('consignes', put('consignes')), storage.subscribe('followups', put('followups')),
-          storage.subscribe('forgotten_items', (arr) => put('oublis')((arr || []).filter(f => !kbIsSwap(f)))), storage.subscribe('pdp_returns', put('pdp')),
+          storage.subscribe('forgotten_items', (arr) => put('oublis')((arr || []).filter(f => !kbIsSwap(f)))), storage.subscribe('pdp_returns', a => put('pdp')(kbNoRolls(a))),
           storage.subscribe(`day_${todayKey()}_anomalies`, put('anom')), storage.subscribe(`day_${todayKey()}_refunds`, put('refunds'))];
         return () => us.forEach(u => { try { u && u(); } catch (_) {} });
       }, []);
@@ -36528,7 +36581,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const drv = kbIsPdpDriver();
       React.useEffect(() => {
         // V9.94 — chauffeur : pdp_returns + pdp_pickups (copies minimales) ; jamais followups ni pdp_treatments
-        const u1 = storage.subscribe('pdp_returns', a => setManual(a || []));
+        const u1 = storage.subscribe('pdp_returns', a => setManual(kbNoRolls(a)));
         const u4 = storage.subscribe('pdp_pickups', a => setPicks(a || []));
         const u2 = drv ? (setFus([]), null) : storage.subscribe('followups', a => setFus(a || []));
         const u3 = drv ? (setTreats([]), null) : storage.subscribe('pdp_treatments', a => setTreats(a || []));
@@ -36736,20 +36789,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           </>}
         </KbSheet>);
     }
-    // V11.43 — BOUTIQUE : 🛒 ROLLS · DOLLIES · CAGETTES — stock sur place + demande de récupération (0 possible par type).
-    //   kb_containers/<site> : { count:{roll,dolly,cagette}, countedAt, countedBy, deliv:{<jour>:{roll,dolly,at}} }
-    //   Sur place = dernier comptage + livraisons Rungis (clôture prépa) depuis − retours pris par le chauffeur depuis.
-    const KB_CONT = [
-      { k: 'roll', ic: '🛒', l: 'Rolls', c: '#6d4c41' },
-      { k: 'dolly', ic: '🛞', l: 'Dollies', c: '#00838f' },
-      { k: 'cagette', ic: '🧺', l: 'Cagettes', c: '#2e7d32' },
-    ];
-    const kbContOf = (r) => ({ roll: Number(r.roll != null ? r.roll : (r.kind === 'rolls' && r.dolly == null && r.cagette == null ? r.qty : 0)) || 0, dolly: Number(r.dolly) || 0, cagette: Number(r.cagette) || 0 });
-    const KB_CONT_SG = { roll: 'roll', dolly: 'dolly', cagette: 'cagette' }; // V12.20 — « 1 dolly » (avant : « 1 dollie »)
-    const kbContLabel = (q) => KB_CONT.filter(t => q[t.k]).map(t => `${q[t.k]} ${q[t.k] > 1 ? t.l.toLowerCase() : KB_CONT_SG[t.k]}`).join(' · ') || '—';
-    // V12.20 — demande sans quantité : « enlever rolls · dollies » ; une fois pris : quantités prises
-    const kbContTxt = (r) => { const q = kbContOf(r || {}), n = KB_CONT.reduce((a, t) => a + q[t.k], 0); if (n) return kbContLabel(q);
-      const a = (r && r.askTypes) || []; return a.length ? 'enlever : ' + KB_CONT.filter(t => a.includes(t.k)).map(t => t.l.toLowerCase()).join(' · ') : '—'; };
     const kbDT = (iso) => { if (!iso) return ''; try { return new Date(iso).toLocaleString('fr-FR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' }); } catch (_) { return String(iso).slice(0, 16); } };
     // V12.20 — chemin d'un retour PDP : demandé → récupéré → vérifié → déposé à PDP
     function KbPdpTrace({ asked, askedBy, rec, recBy, ver, verBy, dep, depBy }) {
@@ -36764,85 +36803,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
     }
     const kbTraceR = (r) => ({ asked: r.createdAt, askedBy: r.createdBy, rec: r.recoveredAt, recBy: r.recoveredBy, ver: r.verifiedAt, verBy: r.verifiedBy, dep: r.depositedAt, depBy: r.depositedBy });
     const kbTraceF = (f) => ({ rec: f.pdpRecoveredAt, recBy: f.pdpRecoveredBy, ver: f.pdpVerifiedAt, verBy: f.pdpVerifiedBy, dep: f.pdpDepositedAt, depBy: f.pdpDepositedBy });
-    async function kbContainersDeliver(day, list) {
-      for (const x of (list || [])) {
-        if (!x || !x.site) continue;
-        try { await storage.setDoc('kb_containers', x.site, { site: x.site, deliv: { [day]: { roll: Number(x.rolls) || 0, dolly: Number(x.dolly) || 0, at: new Date().toISOString() } } }); } catch (_) {}
-      }
-    }
-    function kbContOnSite(doc, rets) {
-      const since = (doc && doc.countedAt) || '';
-      const base = { roll: 0, dolly: 0, cagette: 0, ...((doc && doc.count) || {}) };
-      const out = { ...base };
-      Object.values((doc && doc.deliv) || {}).forEach(d => { if (d && String(d.at || '') > since) { out.roll += Number(d.roll) || 0; out.dolly += Number(d.dolly) || 0; } });
-      (rets || []).forEach(r => { if (r.recoveredAt && String(r.recoveredAt) > since && r.status !== 'pending') { const q = kbContOf(r); KB_CONT.forEach(t => { out[t.k] -= q[t.k]; }); } });
-      KB_CONT.forEach(t => { out[t.k] = Math.max(0, out[t.k]); });
-      return out;
-    }
-    function KbRollsReturnCard({ session, site }) {
-      const showToast = React.useContext(ToastContext);
-      const [all, setAll] = React.useState([]);
-      const [doc, setDoc] = React.useState(null);
-      const [ask, setAsk] = React.useState({ roll: false, dolly: false, cagette: false }); // V12.20 — sans quantité
-      const [cnt, setCnt] = React.useState(null); // comptage en cours
-      const [busy, setBusy] = React.useState(false);
-      React.useEffect(() => storage.subscribe('pdp_returns', a => setAll((a || []).filter(r => r.kind === 'rolls' && r.site === site))), [site]);
-      React.useEffect(() => storage.subscribe('kb_containers', a => setDoc((a || []).find(d => d.id === site) || null)), [site]);
-      if (!site) return null;
-      const onSite = kbContOnSite(doc, all);
-      const open = all.filter(r => r.status !== 'treated');
-      const askTypes = KB_CONT.filter(t => ask[t.k]).map(t => t.k), tot = askTypes.length;
-      const Step = ({ v, set }) => (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <button type="button" className="btn-secondary" style={{ minWidth: 48, minHeight: 48, fontSize: 22 }} onClick={() => set(Math.max(0, v - 1))}>−</button>
-          <b style={{ fontSize: 26, minWidth: 34, textAlign: 'center' }}>{v}</b>
-          <button type="button" className="btn-secondary" style={{ minWidth: 48, minHeight: 48, fontSize: 22 }} onClick={() => set(v + 1)}>+</button>
-        </span>);
-      const send = async () => {
-        if (!tot) { showToast('Coche au moins rolls, dollies ou cagettes'); return; }
-        const what = kbContTxt({ askTypes });
-        if (!window.confirm(`Demander au chauffeur d'enlever à ${site} :\n${what}\n\nIl prend ce qu'il peut et indique combien.`)) return;
-        setBusy(true);
-        try {
-          const id = `pdpret_rolls_${site}_${Date.now()}`, now = new Date().toISOString(), lbl = '🛒 ' + what;
-          await storage.setDoc('pdp_returns', id, { id, kind: 'rolls', site, noQty: true, askTypes, roll: 0, dolly: 0, cagette: 0, produit: lbl, producteur: '', productKey: 'ROLLS', productLabel: lbl, qty: 0, clientName: '', dlc: '',
-            pickupDate: nextDistribDateForSite(site, activeDay()) || '', remark: 'Contenants vides à ramener à PDP', day: activeDay(), status: 'pending', createdBy: session.name, createdAt: now, updatedAt: now });
-          showToast(`🛒 Demande envoyée : ${what}`);
-          setAsk({ roll: false, dolly: false, cagette: false });
-        } catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
-      };
-      const saveCount = async () => {
-        setBusy(true);
-        try { await storage.setDoc('kb_containers', site, { site, count: { roll: cnt.roll, dolly: cnt.dolly, cagette: cnt.cagette }, countedAt: new Date().toISOString(), countedBy: session.name }); setCnt(null); showToast('📝 Comptage enregistré'); }
-        catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
-      };
-      return (
-        <div className="card" style={{ border: '3px solid #6d4c41', background: '#efebe9' }}>
-          <div style={{ fontSize: 19, fontWeight: 800, color: '#4e342e' }}>🛒 Rolls · dollies · cagettes</div>
-          <div style={{ fontSize: 14, fontWeight: 700, marginTop: 8 }}>📍 Sur place à {site}</div>
-          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-            {KB_CONT.map(t => <div key={t.k} style={{ flex: 1, background: '#fff', border: '3px solid ' + t.c, borderRadius: 14, padding: '8px 4px', textAlign: 'center' }}>
-              <div style={{ fontSize: 22 }}>{t.ic}</div><div style={{ fontSize: 30, fontWeight: 900, color: t.c, lineHeight: 1 }}>{onSite[t.k]}</div><div style={{ fontSize: 13, fontWeight: 700 }}>{t.l}</div></div>)}
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--ink-mute)', marginTop: 4 }}>{doc && doc.countedAt ? `Compté par ${doc.countedBy} le ${formatDateShort(String(doc.countedAt).slice(0, 10))} · + livraisons Rungis − retours pris depuis` : 'Pas encore compté : touche « Compter » pour démarrer le suivi'}</div>
-          {!cnt
-            ? <button type="button" className="btn-secondary" style={{ width: '100%', minHeight: 48, marginTop: 8, fontWeight: 700 }} onClick={() => setCnt({ ...onSite })}>📝 Compter ce qu'il y a sur place</button>
-            : <div style={{ background: '#fff', borderRadius: 12, padding: 10, marginTop: 8 }}>
-                {KB_CONT.map(t => <div key={t.k} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '4px 0' }}><b style={{ fontSize: 17 }}>{t.ic} {t.l}</b><Step v={cnt[t.k]} set={v => setCnt(c => ({ ...c, [t.k]: v }))} /></div>)}
-                <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-                  <button type="button" className="btn-primary" disabled={busy} onClick={saveCount} style={{ flex: 1, minHeight: 52, fontWeight: 800 }}>✅ Enregistrer le comptage</button>
-                  <button type="button" className="btn-ghost" onClick={() => setCnt(null)}>Annuler</button>
-                </div>
-              </div>}
-          <div style={{ fontSize: 14, fontWeight: 700, marginTop: 12 }}>🚚 Faire récupérer par le chauffeur (vides)</div>
-          <div style={{ fontSize: 13, color: 'var(--ink-mute)' }}>Pas de quantité : coche ce qu'il faut enlever, le chauffeur prend ce qu'il peut.</div>
-          <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>{KB_CONT.map(t => <button key={t.k} type="button" onClick={() => setAsk(a => ({ ...a, [t.k]: !a[t.k] }))}
-            style={{ flex: 1, minHeight: 64, borderRadius: 14, border: '3px solid ' + t.c, background: ask[t.k] ? t.c : '#fff', color: ask[t.k] ? '#fff' : t.c, fontSize: 16, fontWeight: 800 }}>{ask[t.k] ? '☑' : '☐'} {t.ic}<br />{t.l}</button>)}</div>)}
-          <button type="button" className="btn-primary" disabled={busy || !tot} onClick={send} style={{ width: '100%', minHeight: 56, fontSize: 17, fontWeight: 800, marginTop: 6, background: tot ? '#6d4c41' : '#bdbdbd', borderColor: tot ? '#6d4c41' : '#bdbdbd' }}>{busy ? '⏳…' : tot ? `🚚 Demander la récupération · ${kbContLabel(ask)}` : 'Choisis au moins un roll, dolly ou cagette'}</button>
-          {open.map(r => <div key={r.id} style={{ fontSize: 14, fontWeight: 700, marginTop: 6, color: r.status === 'pending' ? '#e65100' : '#2e7d32' }}>{r.status === 'pending' ? '⏳' : '✅'} {kbContTxt(r)} · demandé par {r.createdBy} le {formatDateShort(String(r.createdAt || '').slice(0, 10))}{r.status === 'pending' ? ' · en attente du chauffeur' : ' · pris par ' + (r.recoveredBy || 'le chauffeur')}</div>)}
-        </div>);
-    }
-
     function PdpReturnsPage({ session, catalogue }) {
       const showToast = React.useContext(ToastContext);
       const B = useKbPdpBoard();
@@ -36911,11 +36871,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
           dlc: dlc || '', robSentDate: nav ? nav.date : '', remark, day: activeDay(), fromReturn: true,
           createdBy: session.name, createdAt: now(), updatedAt: now(),
         });
-      };
-      const treatRolls = async (r) => {
-        setBusy(true);
-        try { await storage.setDoc('pdp_returns', r.id, { status: 'treated', destination: 'rolls', treatedBy: session.name, treatedAt: now() }); showToast(`🛒 ${r.qty || 1} roll(s) reçu(s) à PDP`); }
-        catch (e) { showToast('Erreur : ' + e.message); } finally { setBusy(false); }
       };
       const treatManual = async (r, dest) => {
         setBusy(true);
@@ -37142,17 +37097,16 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                     <b style={{ fontSize: 17 }}>{r.produit || r.productLabel}{(r.qty || 1) > 1 ? ' ×' + r.qty : ''}</b>
                     <span style={{ fontSize: 13, fontWeight: 700, color: sc }}>{sl}{r.status === 'treated' && KB_DEST_UI[r.destination] ? ' → ' + KB_DEST_UI[r.destination].label : ''}</span>
                   </div>
-                  <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>{r.kind === 'rolls' ? '' : (r.dlc ? 'DLC ' + formatDateShort(r.dlc) : 'DLC ?')}{r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}{r.treatedBy ? ' · traité par ' + r.treatedBy : ''}{r.remark ? ' · « ' + r.remark + ' »' : ''}</div>
-                  {r.kind !== 'rolls' && <KbPdpRetOrigin r={r} />}
+                  <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>{r.dlc ? 'DLC ' + formatDateShort(r.dlc) : 'DLC ?'}{r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}{r.treatedBy ? ' · traité par ' + r.treatedBy : ''}{r.remark ? ' · « ' + r.remark + ' »' : ''}</div>
+                  <KbPdpRetOrigin r={r} />
                   <KbPdpTrace {...kbTraceR(r)} />
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
-                    {r.status !== 'treated' && r.kind !== 'rolls' && btn('🎯 Choisir la destination', () => setMDest(r.id), 'var(--master)')}
-                    {['recovered', 'verified', 'deposited'].includes(r.status) && r.kind === 'rolls' && btn('✓ Reçus à PDP', () => treatRolls(r), '#6d4c41')}
+                    {r.status !== 'treated' && btn('🎯 Choisir la destination', () => setMDest(r.id), 'var(--master)')}
                     {(r.status === 'pending' || r.status === 'missing') && btn('✓ Marquer récupéré', () => masterRecovered(r), '#1565c0')}
                     {['recovered', 'verified', 'notfound'].includes(r.status) && btn('🏭 Marquer déposé à PDP', async () => { await storage.setDoc('pdp_returns', r.id, { status: 'deposited', depositedBy: session.name + ' (master)', depositedAt: now() }); showToast('🏭 Déposé'); }, '#2e7d32')}
                     {r.status === 'notfound' && btn('↩️ Remettre à récupérer', async () => { await storage.setDoc('pdp_returns', r.id, { status: 'pending', recoveredBy: '', recoveredAt: '', verifiedBy: '', verifiedAt: '' }); showToast('↩️ À récupérer de nouveau'); }, '#e65100')}
                     {r.status === 'treated' && btn('↩️ Annuler le traitement', () => masterUndo(r), '#ef6c00')}
-                    {r.kind !== 'rolls' && btn('✏️ Corriger le produit', () => setFix({ r, mode: 'edit' }), '#4a148c')}
+                    {btn('✏️ Corriger le produit', () => setFix({ r, mode: 'edit' }), '#4a148c')}
                     {btn('🚫 Retirer du suivi', () => setFix({ r, mode: 'rm' }), 'var(--danger)')}
                   </div>
                   {destRow(r.id, r.dlc, (d) => treatManual(r, d))}
@@ -37198,7 +37152,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '2px 8px', fontWeight: 700 }}>{r.site}</span>
                         {r.crateId ? <KbCrBadge label={r.crateLabel || kbCrateLabel(r.site, r.crateNo)} /> : null}
-                        <b style={{ fontSize: 16 }}>{r.kind === 'rolls' ? '🛒 ' + kbContTxt(r) : (r.produit || r.productLabel) + ((r.qty || 1) > 1 ? ' ×' + r.qty : '')}</b>
+                        <b style={{ fontSize: 16 }}>{(r.produit || r.productLabel) + ((r.qty || 1) > 1 ? ' ×' + r.qty : '')}</b>
                         {r.status === 'notfound' && <span style={{ fontSize: 13, fontWeight: 700, color: '#b71c1c' }}>❓ pas trouvé par le chauffeur</span>}
                       </div>
                       <KbPdpTrace {...kbTraceR(r)} />
@@ -37236,17 +37190,15 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                 <div style={{ fontSize: 23, fontWeight: 700 }}>{r.produit || r.productLabel}{(r.qty || 1) > 1 ? <span style={{ color: '#c62828' }}> ×{r.qty}</span> : ''}</div>
                 <span style={{ background: kbSiteColor(r.site), color: '#fff', borderRadius: 8, padding: '3px 10px', fontWeight: 700, height: 'fit-content' }}>{r.site}</span>
               </div>
-              <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>{r.kind === 'rolls' ? 'Contenants vides : ' + kbContTxt(r) : <>{r.producteur ? r.producteur + ' · ' : ''}{r.dlc ? <>DLC <b>{formatDateShort(r.dlc)}</b></> : 'DLC non renseignée'}</>}{r.depositedBy ? ' · 🏭 déposé par ' + r.depositedBy + (r.depositedAt ? ' à ' + kbHhmm(r.depositedAt) : '') : r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}</div>
-              {r.kind !== 'rolls' && <KbPdpRetOrigin r={r} />}
+              <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>{<>{r.producteur ? r.producteur + ' · ' : ''}{r.dlc ? <>DLC <b>{formatDateShort(r.dlc)}</b></> : 'DLC non renseignée'}</>}{r.depositedBy ? ' · 🏭 déposé par ' + r.depositedBy + (r.depositedAt ? ' à ' + kbHhmm(r.depositedAt) : '') : r.recoveredBy ? ' · récupéré par ' + r.recoveredBy : ''}</div>
+              <KbPdpRetOrigin r={r} />
               <KbPdpTrace {...kbTraceR(r)} />
               <KbPdpPhotoStrip photos={kbPdpPhotosFor(photosAll, r.site, r.recoveredAt)} />
               {isMaster && <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
-                {r.kind !== 'rolls' && <button className="btn-secondary" style={{ fontSize: 14, color: '#4a148c', borderColor: '#4a148c' }} onClick={() => setFix({ r, mode: 'edit' })}>✏️ Corriger le produit</button>}
+                {<button className="btn-secondary" style={{ fontSize: 14, color: '#4a148c', borderColor: '#4a148c' }} onClick={() => setFix({ r, mode: 'edit' })}>✏️ Corriger le produit</button>}
                 <button className="btn-secondary" style={{ fontSize: 14, color: 'var(--danger)', borderColor: 'var(--danger)' }} onClick={() => setFix({ r, mode: 'rm' })}>🚫 Retirer du suivi</button>
               </div>}
-              {r.kind === 'rolls'
-                ? <button disabled={busy} onClick={() => treatRolls(r)} style={{ width: '100%', minHeight: 64, marginTop: 10, fontSize: 20, fontWeight: 800, borderRadius: 14, border: 'none', background: '#6d4c41', color: '#fff' }}>✓ Reçus à PDP ({kbContLabel(kbContOf(r))})</button>
-                : <DestButtons dlc={r.dlc} onPick={(d) => treatManual(r, d)} />}
+              <DestButtons dlc={r.dlc} onPick={(d) => treatManual(r, d)} />
               <LostBtn on={() => lostManual(r)} />
             </div>}
             </React.Fragment>
@@ -42881,7 +42833,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
       const [busy, setBusy] = React.useState(false);
       const [step, setStep] = React.useState('lieux'); // lieux | verif
       const [chk, setChk] = React.useState({}); // clé → false (pas trouvé) ; V11.67 : par défaut = trouvé
-      const [take, setTake] = React.useState({}); // V11.67 — rolls : { [id]: { roll, dolly, cagette } } réellement pris
       const [allChecked, setAllChecked] = React.useState(false); // V11.67 — popup « bravo, tout vérifié »
       const drv = kbIsPdpDriver(); // droits d'écriture (jeton)
       const blind = drv || (session.role === 'pdp' && !session.isMaster && !session._masterView); // V12.49 — affichage : chauffeur, même validé par le registre
@@ -42944,26 +42895,22 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         if (!drv) await storage.setDoc('followups', f.id || f.orderId, val);
       };
       const group = (man, ord) => { const g = {}; man.forEach(r => (g[r.site || '?'] = g[r.site || '?'] || []).push({ k: 'm', r, key: 'm_' + r.id })); ord.forEach(f => (g[f.site || '?'] = g[f.site || '?'] || []).push({ k: 'o', f, key: 'o_' + (f.orderId || f.id) })); return g; };
-      // V11.96 — contenants vides (rolls, dollies, cagettes) : info seulement → encart en haut, pas dans les cartes ni les compteurs
-      const isCont = r => !!(r && r.kind === 'rolls');
-      const contTake = B.ready ? B.recoverManual.filter(isCont) : [];
-      const [contOpen, setContOpen] = React.useState(false);
-      const toTake = B.ready ? group(B.recoverManual.filter(r => !isCont(r)), B.recoverOrders) : {};
-      const toCheck = B.ready ? group(B.pickedManual.filter(r => !isCont(r)), B.pickedOrders) : {};
+      const toTake = B.ready ? group(B.recoverManual, B.recoverOrders) : {};
+      const toCheck = B.ready ? group(B.pickedManual, B.pickedOrders) : {};
       const nTake = Object.values(toTake).reduce((a, l) => a + l.length, 0);
       const nCheck = Object.values(toCheck).reduce((a, l) => a + l.length, 0);
       const itemsOf = (x) => x.k === 'm' ? [{ key: x.key, label: kbProdName(x.r.produit || x.r.productLabel), qty: x.r.qty || 1, sub: [x.r.clientName, x.r.dlc ? 'DLC ' + formatDateShort(x.r.dlc) : ''].filter(Boolean).join(' · ') }]
         : (x.f.items || []).map((it, i) => ({ key: x.key + '__' + i, label: kbProdName(it.produit || ''), qty: it.qty || 1, sub: '🧺 ' + (x.f.consumer_name || '') + (it.dlc ? ' · DLC ' + formatDateShort(it.dlc) : '') }));
-      // V12.49 — à déposer : une ligne par cagette numérotée, puis les retours sans n° et les contenants vides, par lieu
+      // V12.49 — à déposer : une ligne par cagette numérotée, puis les retours sans n°, par lieu
       const depoList = B.ready ? [...B.verifiedManual.map(r => ({ k: 'm', r, key: 'm_' + r.id })), ...B.verifiedOrders.map(f => ({ k: 'o', f, key: 'o_' + (f.orderId || f.id) }))] : [];
       const depoGroups = (() => {
         const g = {}, siteOf = (x) => (x.k === 'm' ? x.r.site : x.f.site) || '?';
         cratesOf(depoList).forEach(c => { g['c_' + c.id] = { id: 'c_' + c.id, o: 0, ic: '📦', t: c.label, s: c.client ? '👤 ' + c.client : '', site: siteOf(c.xs[0]), xs: c.xs }; });
         depoList.filter(x => !isCr(x)).forEach(x => {
-          const cont = x.k === 'm' && isCont(x.r), site = siteOf(x), id = (cont ? 'v_' : 'a_') + site;
-          const q = g[id] || (g[id] = { id, o: cont ? 2 : 1, ic: cont ? '🛒' : '↩️', t: site + (cont ? ' · contenants vides' : ' · retours sans n° de cagette'), s: '', site, xs: [] });
+          const site = siteOf(x), id = 'a_' + site;
+          const q = g[id] || (g[id] = { id, o: 1, ic: '↩️', t: site + ' · retours sans n° de cagette', s: '', site, xs: [] });
           q.xs.push(x);
-          q.s = cont ? q.xs.map(y => kbContTxt(y.r)).join(' · ') : q.xs.flatMap(itemsOf).map(it => it.label + (it.qty > 1 ? ' ×' + it.qty : '')).join(', ');
+          q.s = q.xs.flatMap(itemsOf).map(it => it.label + (it.qty > 1 ? ' ×' + it.qty : '')).join(', ');
         });
         return Object.values(g).sort((a, z) => a.o - z.o || String(a.t).localeCompare(String(z.t)));
       })();
@@ -42992,62 +42939,13 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
         // V12.33 — plus de photo demandée
         setBusy(true);
         try {
-          let restMsg = '';
           for (const x of list) {
-            if (x.k === 'm' && x.r.kind === 'rolls') {
-              // V11.67 — le chauffeur peut en prendre MOINS : on garde ce qu'il a pris, le reste repart en demande
-              const ask = kbContOf(x.r), got = { ...ask, ...(take[x.r.id] || {}) };
-              const tot = KB_CONT.reduce((a, t) => a + (Number(got[t.k]) || 0), 0);
-              const rest = {}; KB_CONT.forEach(t => { rest[t.k] = Math.max(0, (ask[t.k] || 0) - (Number(got[t.k]) || 0)); });
-              const nRest = KB_CONT.reduce((a, t) => a + rest[t.k], 0);
-              if (!nRest) { await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now() }); continue; }
-              if (tot) { const lbl = '🛒 ' + kbContLabel(got); await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now(), roll: got.roll, dolly: got.dolly, cagette: got.cagette, qty: tot, produit: lbl, productLabel: lbl, askedInit: ask }); }
-              const rlbl = '🛒 ' + kbContLabel(rest);
-              const rid = tot ? `pdpret_rolls_${x.r.site}_${Date.now()}_r` : x.r.id;
-              try {
-                await storage.setDoc('pdp_returns', rid, { ...(tot ? { id: rid, kind: 'rolls', site: x.r.site, productKey: 'ROLLS', producteur: '', clientName: '', dlc: '', pickupDate: x.r.pickupDate || '', day: x.r.day || todayKey(), createdBy: x.r.createdBy || session.name, createdAt: x.r.createdAt || now() } : {}),
-                  status: 'pending', roll: rest.roll, dolly: rest.dolly, cagette: rest.cagette, qty: nRest, produit: rlbl, productLabel: rlbl, remark: `Reste à ramener (${session.name} en a pris ${tot ? kbContLabel(got) : 'aucun'})`, updatedAt: now() });
-                restMsg += ` · reste ${kbContLabel(rest)} à ${x.r.site}`;
-              } catch (e) { restMsg += ` · ⚠️ reste ${kbContLabel(rest)} non enregistré, préviens ${x.r.site}`; }
-              continue;
-            }
             if (x.k === 'm') await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now() });
             else await pickupSet(x.f, { pdpRecoveredAt: now(), pdpRecoveredBy: session.name });
           }
-          if (restMsg) showToast('✓ Pris' + restMsg);
           muCelebrate(list.length, 'dans le camion');
         } catch (e) { denied(e); } finally { setBusy(false); }
       };
-      // V11.96 — contenants vides : « pris » au lieu → récupéré + vérifié d'office (rien à vérifier pour du vide) ; le reste repart en demande
-      const takeCont = async (x) => {
-        setBusy(true);
-        try {
-          const ask = kbContOf(x.r), got = { ...(x.r.noQty ? { roll: 0, dolly: 0, cagette: 0 } : ask), ...(take[x.r.id] || {}) };
-          const tot = KB_CONT.reduce((a, t) => a + (Number(got[t.k]) || 0), 0);
-          const ok = { status: 'verified', recoveredBy: session.name, recoveredAt: now(), verifiedBy: session.name, verifiedAt: now() };
-          if (x.r.noQty) { // V12.20 — sans quantité : ce qui est pris = la demande est faite ; rien pris = la demande reste
-            if (!tot) { showToast('Mets combien tu as pris (rien pris : la demande reste pour la prochaine fois)'); return; }
-            const lbl = '🛒 ' + kbContLabel(got);
-            await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now(), roll: got.roll, dolly: got.dolly, cagette: got.cagette, qty: tot, produit: lbl, productLabel: lbl });
-            await storage.setDoc('pdp_returns', x.r.id, ok);
-            setTake(o => { const k = { ...o }; delete k[x.r.id]; return k; });
-            showToast('✓ ' + x.r.site + ' · ' + kbContLabel(got) + ' dans le camion'); return;
-          }
-          const rest = {}; KB_CONT.forEach(t => { rest[t.k] = Math.max(0, (ask[t.k] || 0) - (Number(got[t.k]) || 0)); });
-          const nRest = KB_CONT.reduce((a, t) => a + rest[t.k], 0);
-          if (!nRest) { await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now() }); await storage.setDoc('pdp_returns', x.r.id, ok); showToast('✓ ' + x.r.site + ' · ' + kbContLabel(ask) + ' dans le camion'); return; }
-          if (tot) { const lbl = '🛒 ' + kbContLabel(got); await storage.setDoc('pdp_returns', x.r.id, { status: 'recovered', recoveredBy: session.name, recoveredAt: now(), roll: got.roll, dolly: got.dolly, cagette: got.cagette, qty: tot, produit: lbl, productLabel: lbl, askedInit: ask });
-            await storage.setDoc('pdp_returns', x.r.id, ok); }
-          const rlbl = '🛒 ' + kbContLabel(rest), rid = tot ? `pdpret_rolls_${x.r.site}_${Date.now()}_r` : x.r.id;
-          await storage.setDoc('pdp_returns', rid, { ...(tot ? { id: rid, kind: 'rolls', site: x.r.site, productKey: 'ROLLS', producteur: '', clientName: '', dlc: '', pickupDate: x.r.pickupDate || '', day: x.r.day || todayKey(), createdBy: x.r.createdBy || session.name, createdAt: x.r.createdAt || now() } : {}),
-            status: 'pending', roll: rest.roll, dolly: rest.dolly, cagette: rest.cagette, qty: nRest, produit: rlbl, productLabel: rlbl, remark: `Reste à ramener (${session.name} en a pris ${tot ? kbContLabel(got) : 'aucun'})`, updatedAt: now() });
-          setTake(o => { const k = { ...o }; delete k[x.r.id]; return k; });
-          showToast('✓ ' + x.r.site + (tot ? ' · pris ' + kbContLabel(got) : '') + ' · reste ' + kbContLabel(rest) + ' pour la prochaine fois');
-        } catch (e) { denied(e); } finally { setBusy(false); }
-      };
-      const contTot = {}; contTake.forEach(r => { const c = kbContOf(r); KB_CONT.forEach(t => { contTot[t.k] = (contTot[t.k] || 0) + (c[t.k] || 0); }); });
-      const contNq = Array.from(new Set(contTake.filter(r => r.noQty).flatMap(r => r.askTypes || []))); // V12.20
-      const contSites = Array.from(new Set(contTake.map(r => r.site || '?'))).sort();
       // ── 🔍 vérification d'un lieu (photos en haut) ──
       const checkSite = async (s, list) => {
         const keys = list.flatMap(itemsOf).map(i => i.key);
@@ -43102,35 +43000,6 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
             <StepChip n={nDepo} ic="🏭" t="Déposer" c="#2e7d32" on={false} onClick={() => { const el = document.getElementById('kb-depot'); if (el) el.scrollIntoView({ behavior: 'smooth' }); }} />
           </div>
           {!B.ready && <div className="card" style={{ padding: 16, fontSize: 18 }}>Chargement…</div>}
-          {B.ready && contTake.length > 0 && <button type="button" onClick={() => setContOpen(true)} style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', textAlign: 'left', border: '2px solid #a1887f', borderRadius: 14, background: '#efebe9', color: '#3e2723', padding: '8px 12px', cursor: 'pointer' }}>
-            <span style={{ fontSize: 26 }}>🛒</span>
-            <span style={{ flex: 1, minWidth: 0 }}><b style={{ fontSize: 16, display: 'block' }}>Pense aux contenants vides</b>
-              <span style={{ fontSize: 14 }}>{[KB_CONT.some(t => contTot[t.k]) ? kbContLabel(contTot) : '', contNq.length ? kbContTxt({ askTypes: contNq }) : ''].filter(Boolean).join(' · ')} · {contSites.join(', ')}</span></span>
-            <span style={{ fontSize: 14, fontWeight: 800, color: '#6d4c41', whiteSpace: 'nowrap' }}>Détail ›</span>
-          </button>}
-          {contOpen && (
-            <div onClick={() => setContOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 9999, background: 'rgba(0,0,0,.55)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center' }}>
-              <div onClick={e => e.stopPropagation()} style={{ background: '#fff', color: '#111', width: '100%', maxWidth: 560, maxHeight: '88vh', overflowY: 'auto', borderRadius: '20px 20px 0 0', padding: '14px 14px calc(16px + env(safe-area-inset-bottom))' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><b style={{ flex: 1, fontSize: 22 }}>🛒 Contenants vides à ramener</b><button type="button" onClick={() => setContOpen(false)} style={{ width: 44, height: 44, borderRadius: 22, border: 'none', background: '#eceff1', fontSize: 20, fontWeight: 900 }}>✕</button></div>
-                <div style={{ fontSize: 14, color: '#607d8b', margin: '2px 0 10px' }}>Pour info : si tu as la place. Ce que tu ne prends pas reste demandé pour la prochaine fois.</div>
-                {!contTake.length && <div style={{ fontSize: 18, fontWeight: 700, color: '#2e7d32' }}>👍 Plus rien à ramener</div>}
-                {contTake.slice().sort((a, b) => String(a.site).localeCompare(String(b.site))).map(r => { const x = { k: 'm', r, key: 'm_' + r.id }, ask = kbContOf(r), nq = !!r.noQty, got = { ...(nq ? { roll: 0, dolly: 0, cagette: 0 } : ask), ...(take[r.id] || {}) }; return (
-                  <div key={r.id} style={{ border: '3px solid ' + kbSiteColor(r.site), borderRadius: 14, padding: '8px 12px', marginBottom: 8 }}>
-                    <div style={{ fontSize: 20, fontWeight: 900 }}>📍 {r.site} <span style={{ fontSize: 14, fontWeight: 600, color: '#607d8b' }}>{siteLabel(r.site) !== r.site ? siteLabel(r.site) : ''}</span></div>
-                    {KB_CONT.filter(t => nq ? (r.askTypes || []).includes(t.k) : ask[t.k]).map(t => (
-                      <div key={t.k} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '3px 0' }}>
-                        <span style={{ fontSize: 17, fontWeight: 700 }}>{t.ic} {t.l} <span style={{ fontSize: 13, color: '#607d8b' }}>{nq ? '(combien tu prends ?)' : `(demandé ${ask[t.k]})`}</span></span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <button type="button" disabled={busy} onClick={() => setTake(o => ({ ...o, [r.id]: { ...got, [t.k]: Math.max(0, got[t.k] - 1) } }))} style={{ width: 48, height: 48, borderRadius: 12, fontSize: 26, fontWeight: 800, border: '2px solid #cfd8dc', background: '#fff' }}>−</button>
-                          <b style={{ fontSize: 26, minWidth: 32, textAlign: 'center', color: got[t.k] < ask[t.k] ? '#e65100' : 'inherit' }}>{got[t.k]}</b>
-                          <button type="button" disabled={busy || (!nq && got[t.k] >= ask[t.k])} onClick={() => setTake(o => ({ ...o, [r.id]: { ...got, [t.k]: nq ? got[t.k] + 1 : Math.min(ask[t.k], got[t.k] + 1) } }))} style={{ width: 48, height: 48, borderRadius: 12, fontSize: 26, fontWeight: 800, border: '2px solid #2e7d32', background: '#e8f5e9' }}>+</button>
-                        </span>
-                      </div>))}
-                    <button type="button" disabled={busy} onClick={() => takeCont(x)} style={{ width: '100%', minHeight: 54, marginTop: 6, borderRadius: 12, border: 'none', background: '#6d4c41', color: '#fff', fontSize: 18, fontWeight: 800 }}>{busy ? '⏳…' : '✓ Pris à ' + r.site + ' (' + kbContLabel(got) + ')'}</button>
-                  </div>); })}
-              </div>
-            </div>)}
-
           {B.ready && step === 'lieux' && (!nTake
             ? <div className="card" style={{ textAlign: 'center', padding: '22px 14px', fontSize: 21, fontWeight: 700, color: '#2e7d32' }}>👍 Rien à prendre en boutique</div>
             : Object.keys(toTake).sort().map(s => { const list = toTake[s], ph = kbPdpPhotosFor(photos, s, null).filter(p => p.by === session.name || !blind); return (
@@ -43160,7 +43029,7 @@ ${kbCmExcHtml(kbCmExc(lieu, day, c.site), day)}
                   {list.some(x => !isCr(x)) && <>
                   {cratesOf(list).length > 0 && <div style={{ fontSize: 16, fontWeight: 800, marginTop: 4 }}>Autres retours (sans n° de cagette) :</div>}
                   <div style={{ fontSize: 15, color: 'var(--ink-soft)' }}>Dans la cagette « Retour PDP » :</div>
-                  {list.filter(x => !isCr(x) && !(x.k === 'm' && x.r.kind === 'rolls')).flatMap(itemsOf).map(i => <div key={i.key} style={{ fontSize: 18, fontWeight: 700 }}>• {i.label}{i.qty > 1 ? <span style={{ color: '#c62828' }}> ×{i.qty}</span> : ''} <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-soft)' }}>{i.sub}</span></div>)}
+                  {list.filter(x => !isCr(x)).flatMap(itemsOf).map(i => <div key={i.key} style={{ fontSize: 18, fontWeight: 700 }}>• {i.label}{i.qty > 1 ? <span style={{ color: '#c62828' }}> ×{i.qty}</span> : ''} <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--ink-soft)' }}>{i.sub}</span></div>)}
                   {/* V12.33 — photos retirées */}
                   <button disabled={busy} onClick={() => takeSite(s, list.filter(x => !isCr(x)))} style={{ minHeight: 66, borderRadius: 14, border: 'none', background: '#2e7d32', color: '#fff', fontSize: 21, fontWeight: 800, cursor: 'pointer' }}>✓ J'ai pris le retour de {s}</button>
                   </>}
